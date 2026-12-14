@@ -5,6 +5,22 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-14
+
+### Fixed
+- **Missing-Files Detection on Startup (`bt-core`, `bt-storage`, `bt-engine`, `bt-ui`)**
+  - Stopped PeerCraft from silently re-downloading deleted or unmounted torrent content on restart. Torrents with previously verified data whose wanted files are missing now enter `TorrentStatus::Error` (`Missing files`) with their fast-resume metadata preserved across restarts.
+  - Blocked `Resume`, `StartStream`, and tray **Resume All** from blindly overriding a missing-files error; use **Force Recheck**, **Set Location**, or **Remove** to recover.
+  - Added `error_message` to `TorrentSnapshot` with a `"Missing files"` status pill, hover tooltip, and General tab error row.
+- **Persistent Per-Torrent Share Ratio & Uploaded Bytes (`bt-engine`, `bt-ui`)**
+  - Persisted per-torrent `uploaded_bytes` in `session.bencode` and restored it across restarts and `ForceRecheck` so the **Uploaded** and **Ratio** columns no longer reset to `0` after reopening PeerCraft.
+  - Updated ratio formatting and sorting so torrents with `downloaded_bytes == 0` (such as seeding-only torrents added with skip-hash-check) fall back to selected file size (`selected_total_bytes`) before `total_bytes`, or `"∞"` when both are zero.
+
+### Changed
+- **Workspace Version & Branding (`Cargo.toml`, `assets`)**
+  - Updated workspace crate version to `0.3.4` (shown live in **Help → About**).
+  - Updated README logo asset sizing to 256×256.
+
 ## [0.3.3] - 2026-12-04
 
 ### Added
