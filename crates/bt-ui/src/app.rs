@@ -2524,7 +2524,7 @@ impl PeercraftApp {
                                                                 &format_torrent_ratio(
                                                                     t.uploaded_bytes,
                                                                     t.downloaded_bytes,
-                                                                    t.total_bytes,
+                                                                    ratio_fallback_bytes(t),
                                                                 ),
                                                                 is_selected,
                                                             );
@@ -5214,11 +5214,20 @@ fn eta_secs(t: &TorrentSnapshot) -> u64 {
     }
 }
 
+fn ratio_fallback_bytes(t: &TorrentSnapshot) -> u64 {
+    let selected = selected_total_bytes(t);
+    if selected > 0 {
+        selected
+    } else {
+        t.total_bytes
+    }
+}
+
 fn ratio_f64(t: &TorrentSnapshot) -> f64 {
     let denom = if t.downloaded_bytes > 0 {
         t.downloaded_bytes
     } else {
-        t.total_bytes
+        ratio_fallback_bytes(t)
     };
     if denom == 0 {
         if t.uploaded_bytes > 0 {
@@ -5485,7 +5494,7 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
             ui.label(format_torrent_ratio(
                 t.uploaded_bytes,
                 t.downloaded_bytes,
-                t.total_bytes,
+                ratio_fallback_bytes(t),
             ));
             ui.end_row();
 
@@ -7646,6 +7655,73 @@ mod tests {
         );
         assert_eq!(format_rate_limit(0), "∞");
         assert_eq!(format_rate_limit(512), "512 kB/s");
+    }
+
+    #[test]
+    fn ratio_fallback_uses_selected_files_before_total_bytes() {
+        use bt_core::{FilePriority, FileSnapshot};
+        use std::path::PathBuf;
+
+        let mut snap = TorrentSnapshot {
+            info_hash: InfoHash::new([7u8; 20]),
+            name: "multi".to_owned(),
+            status: TorrentStatus::Seeding,
+            priority: TorrentPriority::Normal,
+            label: None,
+            total_bytes: 10_000,
+            downloaded_bytes: 0,
+            uploaded_bytes: 500,
+            remaining_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            connected_peers: 0,
+            seeds: 0,
+            progress: 1.0,
+            save_dir: PathBuf::from("/tmp"),
+            save_path: PathBuf::from("/tmp/multi"),
+            piece_length: 1000,
+            num_pieces: 10,
+            completed_pieces: 10,
+            pieces: Bitfield::new(10),
+            elapsed_secs: 0,
+            trackers: Vec::new(),
+            peers: Vec::new(),
+            files: vec![
+                FileSnapshot {
+                    path: "keep.bin".to_owned(),
+                    size: 1_000,
+                    selected: true,
+                    priority: FilePriority::Normal,
+                },
+                FileSnapshot {
+                    path: "skip.bin".to_owned(),
+                    size: 9_000,
+                    selected: false,
+                    priority: FilePriority::Skip,
+                },
+            ],
+            properties: TorrentProperties::default(),
+            sequential_download: false,
+            queue_position: 1,
+            added_at: None,
+            completed_at: None,
+            streaming_file_index: None,
+            stream_url: None,
+            error_message: None,
+        };
+
+        // downloaded_bytes == 0 -> uses selected files (1_000), not total_bytes (10_000).
+        assert_eq!(super::ratio_fallback_bytes(&snap), 1_000);
+        assert!((super::ratio_f64(&snap) - 0.5).abs() < 1e-9);
+
+        // If all files are skipped, falls back to total_bytes (10_000).
+        snap.files[0].selected = false;
+        assert_eq!(super::ratio_fallback_bytes(&snap), 10_000);
+        assert!((super::ratio_f64(&snap) - 0.05).abs() < 1e-9);
+
+        // When downloaded_bytes > 0, downloaded_bytes remains the primary denominator.
+        snap.downloaded_bytes = 250;
+        assert!((super::ratio_f64(&snap) - 2.0).abs() < 1e-9);
     }
 
     #[test]
