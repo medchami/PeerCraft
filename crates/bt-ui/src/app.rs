@@ -27,8 +27,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::flags;
 use crate::format::{
-    format_bytes, format_duration, format_eta, format_ratio, format_speed, format_speed_or_empty,
-    format_swarm_count, format_timestamp_opt,
+    format_bytes, format_duration, format_eta, format_speed, format_speed_or_empty,
+    format_swarm_count, format_timestamp_opt, format_torrent_ratio,
 };
 use crate::icons::{self, Icon};
 use crate::launch::LaunchInput;
@@ -2521,9 +2521,10 @@ impl PeercraftApp {
                                                         TorrentColumn::Ratio => {
                                                             theme::table_cell_right(
                                                                 ui,
-                                                                &format_ratio(
+                                                                &format_torrent_ratio(
                                                                     t.uploaded_bytes,
                                                                     t.downloaded_bytes,
+                                                                    t.total_bytes,
                                                                 ),
                                                                 is_selected,
                                                             );
@@ -5214,10 +5215,19 @@ fn eta_secs(t: &TorrentSnapshot) -> u64 {
 }
 
 fn ratio_f64(t: &TorrentSnapshot) -> f64 {
-    if t.downloaded_bytes == 0 {
-        0.0
+    let denom = if t.downloaded_bytes > 0 {
+        t.downloaded_bytes
     } else {
-        t.uploaded_bytes as f64 / t.downloaded_bytes as f64
+        t.total_bytes
+    };
+    if denom == 0 {
+        if t.uploaded_bytes > 0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else {
+        t.uploaded_bytes as f64 / denom as f64
     }
 }
 
@@ -5472,7 +5482,11 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
             ui.label(RichText::new("Up Limit:").color(label_color));
             ui.label(format_rate_limit(t.properties.max_upload_kbps));
             ui.label(RichText::new("Share Ratio:").color(label_color));
-            ui.label(format_ratio(t.uploaded_bytes, t.downloaded_bytes));
+            ui.label(format_torrent_ratio(
+                t.uploaded_bytes,
+                t.downloaded_bytes,
+                t.total_bytes,
+            ));
             ui.end_row();
 
             ui.label(RichText::new("Status:").color(label_color));

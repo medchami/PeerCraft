@@ -2646,6 +2646,7 @@ impl TorrentEngine {
                             bitfield_bytes: saved.verified_bitfield,
                             fingerprints: saved.file_fingerprints,
                             downloaded_bytes: saved.downloaded_bytes,
+                            uploaded_bytes: saved.uploaded_bytes,
                             custom_trackers: saved.custom_trackers,
                             file_priorities: saved.file_priorities,
                             enable_dht: saved.enable_dht,
@@ -5869,6 +5870,12 @@ fn prepare_persist_job(
             }
             let custom_trackers: Vec<String> =
                 m.snapshot.trackers.iter().map(|t| t.url.clone()).collect();
+            let uploaded_bytes = m
+                .shared
+                .as_ref()
+                .map_or(m.snapshot.uploaded_bytes, |shared| {
+                    lock_state(shared).uploaded_bytes
+                });
             SavedTorrent {
                 torrent_bytes: m.torrent_bytes.clone(),
                 magnet_uri: m.magnet_uri.clone(),
@@ -5881,6 +5888,7 @@ fn prepare_persist_job(
                 verified_bitfield,
                 file_fingerprints: preserved_fps,
                 downloaded_bytes,
+                uploaded_bytes,
                 custom_trackers,
                 sequential_download: m.snapshot.sequential_download,
                 queue_position: m.snapshot.queue_position,
@@ -6514,6 +6522,7 @@ struct FastResumeData {
     bitfield_bytes: Option<Vec<u8>>,
     fingerprints: Vec<(u64, u64)>,
     downloaded_bytes: u64,
+    uploaded_bytes: u64,
     custom_trackers: Vec<String>,
     file_priorities: Vec<FilePriority>,
     enable_dht: bool,
@@ -6640,6 +6649,10 @@ fn add_torrent_bytes_with_desired(
             let mut preserved_fast_resume: Option<PreservedFastResume> = None;
             let mut initial_bf = Bitfield::new(num_pieces);
             let mut initial_downloaded = 0u64;
+            let initial_uploaded = fast_resume.as_ref().map_or(0, |fr| fr.uploaded_bytes);
+            if initial_uploaded > 0 {
+                lock_state(&shared).uploaded_bytes = initial_uploaded;
+            }
             if let Some(fr) = fast_resume {
                 match fr
                     .bitfield_bytes
@@ -6764,7 +6777,7 @@ fn add_torrent_bytes_with_desired(
                 label: options.label,
                 total_bytes,
                 downloaded_bytes: initial_downloaded,
-                uploaded_bytes: 0,
+                uploaded_bytes: initial_uploaded,
                 remaining_bytes,
                 download_rate_bps: 0,
                 upload_rate_bps: 0,
@@ -19132,6 +19145,122 @@ mod tests {
 
             assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
         }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn uploaded_bytes_persists_across_session_restart_and_recheck() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-uploaded-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let download_dir = tmp_dir.join("downloads");
+        fs::create_dir_all(&download_dir).unwrap();
+        let session_path = tmp_dir.join("session.bencode");
+
+        let payload = vec![0x3Cu8; 32 * 1024];
+        let piece_len = 32 * 1024usize;
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"seed.bin".to_vec()));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(bt_core::sha1(&payload).to_vec()),
+        );
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"http://127.0.0.1:9/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+        let content_path = download_dir.join("seed.bin");
+        fs::write(&content_path, &payload).unwrap();
+
+        // Seed a session file with a pre-existing uploaded_bytes counter (simulating prior seeding).
+        let store = FilePieceStore::new(meta.info.clone(), &download_dir);
+        let mut bf = Bitfield::new(1);
+        bf.set_piece(0);
+        let initial_state = crate::session::SessionState {
+            torrents: vec![SavedTorrent {
+                torrent_bytes: Some(torrent_bytes),
+                magnet_uri: None,
+                download_dir: download_dir.clone(),
+                status: TorrentStatus::Seeding,
+                priority: TorrentPriority::Normal,
+                label: None,
+                selected_files: vec![true],
+                file_priorities: vec![FilePriority::Normal],
+                verified_bitfield: Some(bf.as_bytes().to_vec()),
+                file_fingerprints: store.file_fingerprints(),
+                downloaded_bytes: payload.len() as u64,
+                uploaded_bytes: 98_304,
+                custom_trackers: Vec::new(),
+                sequential_download: false,
+                queue_position: 1,
+                enable_dht: false,
+                added_at: None,
+                completed_at: None,
+            }],
+            ..crate::session::SessionState::default()
+        };
+        save_session_state(&session_path, &initial_state).unwrap();
+
+        // Restart 1: fast-resume must restore uploaded_bytes = 98_304, and ForceRecheck must keep it.
+        {
+            let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+            let mut snap_rx = engine.snapshots();
+
+            let restored = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                        if t.status == TorrentStatus::Seeding {
+                            break t.clone();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("torrent must restore to Seeding");
+            assert_eq!(restored.uploaded_bytes, 98_304);
+            assert_eq!(restored.downloaded_bytes, payload.len() as u64);
+
+            engine
+                .send(EngineCommand::ForceRecheck(info_hash))
+                .await
+                .unwrap();
+            let rechecked = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                        if t.status == TorrentStatus::Seeding && t.completed_pieces == 1 {
+                            break t.clone();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("ForceRecheck must return to Seeding");
+            assert_eq!(rechecked.uploaded_bytes, 98_304);
+
+            assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        }
+
+        // Verify persisted session.bencode still contains uploaded_bytes = 98_304.
+        let persisted = load_session_state(&session_path);
+        assert_eq!(persisted.torrents.len(), 1);
+        assert_eq!(persisted.torrents[0].uploaded_bytes, 98_304);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

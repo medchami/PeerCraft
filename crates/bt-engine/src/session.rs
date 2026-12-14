@@ -55,6 +55,8 @@ pub struct SavedTorrent {
     pub file_fingerprints: Vec<(u64, u64)>,
     /// Persisted verified downloaded byte count for fast-resume.
     pub downloaded_bytes: u64,
+    /// Persisted cumulative uploaded byte count for this torrent.
+    pub uploaded_bytes: u64,
     /// Persisted tracker URLs (including manually added trackers).
     pub custom_trackers: Vec<String>,
     /// Whether sequential piece downloading is enabled for this torrent.
@@ -309,7 +311,13 @@ fn encode_torrents(entries: &[SavedTorrent]) -> Vec<BencodeValue> {
             if entry.downloaded_bytes > 0 {
                 d.insert(
                     b"downloaded_bytes".to_vec(),
-                    BencodeValue::Int(entry.downloaded_bytes as i64),
+                    BencodeValue::Int(entry.downloaded_bytes.min(i64::MAX as u64) as i64),
+                );
+            }
+            if entry.uploaded_bytes > 0 {
+                d.insert(
+                    b"uploaded_bytes".to_vec(),
+                    BencodeValue::Int(entry.uploaded_bytes.min(i64::MAX as u64) as i64),
                 );
             }
             if !entry.custom_trackers.is_empty() {
@@ -583,6 +591,11 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             .and_then(BencodeValue::as_int)
             .map(|v| v.max(0) as u64)
             .unwrap_or(0);
+        let uploaded_bytes = d
+            .get(b"uploaded_bytes".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
         let custom_trackers = d
             .get(b"custom_trackers".as_slice())
             .and_then(BencodeValue::as_list)
@@ -628,6 +641,7 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             verified_bitfield,
             file_fingerprints,
             downloaded_bytes,
+            uploaded_bytes,
             custom_trackers,
             sequential_download,
             queue_position,
@@ -687,6 +701,7 @@ mod tests {
                 verified_bitfield: Some(vec![0b1100_0000]),
                 file_fingerprints: vec![(16384, 1_700_000_000)],
                 downloaded_bytes: 16384,
+                uploaded_bytes: 32768,
                 custom_trackers: vec!["http://tracker.example.com/announce".to_owned()],
                 sequential_download: true,
                 queue_position: 1,
@@ -708,6 +723,7 @@ mod tests {
                 verified_bitfield: None,
                 file_fingerprints: Vec::new(),
                 downloaded_bytes: 0,
+                uploaded_bytes: 0,
                 custom_trackers: Vec::new(),
                 sequential_download: false,
                 queue_position: 2,

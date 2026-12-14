@@ -72,10 +72,26 @@ pub fn format_eta(remaining_bytes: u64, download_rate_bps: u64) -> String {
 /// Computes share ratio (`uploaded / downloaded`).
 pub fn format_ratio(uploaded: u64, downloaded: u64) -> String {
     if downloaded == 0 {
-        "0.000".to_owned()
+        if uploaded > 0 {
+            "∞".to_owned()
+        } else {
+            "0.000".to_owned()
+        }
     } else {
         format!("{:.3}", uploaded as f64 / downloaded as f64)
     }
+}
+
+/// Computes share ratio for a torrent, falling back to `total_bytes` as the
+/// denominator when `downloaded == 0` (e.g., seeding-only torrents added with
+/// skip-hash-check) and `"∞"` when both `downloaded` and `total_bytes` are `0`.
+pub fn format_torrent_ratio(uploaded: u64, downloaded: u64, total_bytes: u64) -> String {
+    let denom = if downloaded > 0 {
+        downloaded
+    } else {
+        total_bytes
+    };
+    format_ratio(uploaded, denom)
 }
 
 /// Formats a swarm count column (`Seeds` or `Peers`) as `connected (swarm)` when
@@ -130,6 +146,12 @@ mod tests {
         assert_eq!(format_duration(2283), "38m 3s");
         assert_eq!(format_eta(1000, 0), "∞");
         assert_eq!(format_ratio(500, 1000), "0.500");
+        assert_eq!(format_ratio(0, 0), "0.000");
+        assert_eq!(format_ratio(500, 0), "∞");
+        assert_eq!(format_torrent_ratio(500, 1000, 2000), "0.500");
+        assert_eq!(format_torrent_ratio(500, 0, 1000), "0.500");
+        assert_eq!(format_torrent_ratio(500, 0, 0), "∞");
+        assert_eq!(format_torrent_ratio(0, 0, 1000), "0.000");
         assert_eq!(format_swarm_count(6, 10), "6 (10)");
         assert_eq!(format_swarm_count(0, 112), "0 (112)");
         assert_eq!(format_swarm_count(4, 0), "4");
