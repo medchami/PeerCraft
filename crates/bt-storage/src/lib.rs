@@ -94,6 +94,42 @@ impl From<io::Error> for StorageError {
     }
 }
 
+/// Reason why persisted fast-resume file fingerprints failed to match disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FingerprintMismatch {
+    /// No file fingerprints were persisted for this torrent.
+    NoSavedFingerprints,
+    /// Number of saved fingerprints differs from the torrent's file count.
+    FileCountChanged { saved: usize, current: usize },
+    /// One or more previously-present wanted files are missing on disk.
+    MissingFiles(Vec<String>),
+    /// A file's size or modification timestamp changed on disk.
+    Modified(String),
+}
+
+impl fmt::Display for FingerprintMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSavedFingerprints => write!(f, "no saved file fingerprints"),
+            Self::FileCountChanged { saved, current } => {
+                write!(f, "file count changed (saved {saved}, torrent {current})")
+            }
+            Self::MissingFiles(names) => match names.as_slice() {
+                [] => write!(f, "files missing on disk"),
+                [only] => write!(f, "'{only}' missing on disk"),
+                [first, rest @ ..] => {
+                    write!(
+                        f,
+                        "'{first}' and {} more file(s) missing on disk",
+                        rest.len()
+                    )
+                }
+            },
+            Self::Modified(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
 /// Abstract piece storage interface.
 pub trait PieceStore {
     fn write_verified_piece(&mut self, piece_index: usize, data: &[u8])
@@ -472,20 +508,42 @@ impl FilePieceStore {
     }
 
     /// Validates whether every file on disk matches the persisted `(size, mtime_secs)`
-    /// fingerprints (whole-second mtime precision). Returns `Ok(())` on hit or an
-    /// explanatory miss reason on mismatch.
-    pub fn check_fingerprints(&self, saved: &[(u64, u64)]) -> Result<(), String> {
+    /// fingerprints (whole-second mtime precision). Returns `Ok(())` on hit or a
+    /// structured [`FingerprintMismatch`] distinguishing missing wanted files from
+    /// modified files.
+    pub fn check_fingerprints(&self, saved: &[(u64, u64)]) -> Result<(), FingerprintMismatch> {
         if saved.is_empty() {
-            return Err("no saved file fingerprints".to_owned());
+            return Err(FingerprintMismatch::NoSavedFingerprints);
         }
         if saved.len() != self.files.len() {
-            return Err(format!(
-                "file count changed (saved {}, torrent {})",
-                saved.len(),
-                self.files.len()
-            ));
+            return Err(FingerprintMismatch::FileCountChanged {
+                saved: saved.len(),
+                current: self.files.len(),
+            });
         }
         let current = self.file_fingerprints();
+        let mut missing_files = Vec::new();
+        for (i, &(sav_sz, sav_mt)) in saved.iter().enumerate() {
+            let wanted = self
+                .file_priorities
+                .get(i)
+                .copied()
+                .unwrap_or(FilePriority::Normal)
+                .is_wanted();
+            if wanted && (sav_sz > 0 || sav_mt > 0) && !self.files[i].path.exists() {
+                let name = self.files[i]
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                missing_files.push(name);
+            }
+        }
+        if !missing_files.is_empty() {
+            return Err(FingerprintMismatch::MissingFiles(missing_files));
+        }
+
         for (i, (&(cur_sz, cur_mt), &(sav_sz, sav_mt))) in
             current.iter().zip(saved.iter()).enumerate()
         {
@@ -494,14 +552,15 @@ impl FilePieceStore {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("file");
-            if cur_mt == 0 && cur_sz == 0 && (sav_sz > 0 || sav_mt > 0) {
-                return Err(format!("'{name}' missing on disk"));
-            }
             if cur_sz != sav_sz {
-                return Err(format!("'{name}' size changed ({sav_sz} -> {cur_sz})"));
+                return Err(FingerprintMismatch::Modified(format!(
+                    "'{name}' size changed ({sav_sz} -> {cur_sz})"
+                )));
             }
             if cur_mt != sav_mt {
-                return Err(format!("'{name}' mtime changed ({sav_mt}s -> {cur_mt}s)"));
+                return Err(FingerprintMismatch::Modified(format!(
+                    "'{name}' mtime changed ({sav_mt}s -> {cur_mt}s)"
+                )));
             }
         }
         Ok(())
@@ -1085,6 +1144,66 @@ mod tests {
             store.read_file_range(1, 120, 20),
             Err(StorageError::InvalidRange { .. })
         ));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn check_fingerprints_distinguishes_missing_wanted_files_from_skipped_and_modified() {
+        use bt_core::TorrentFile;
+
+        let file0 = vec![0xAAu8; 64];
+        let file1 = vec![0xBBu8; 64];
+        let mut full = Vec::new();
+        full.extend_from_slice(&file0);
+        full.extend_from_slice(&file1);
+
+        let piece_len = 64usize;
+        let pieces: Vec<[u8; 20]> = full.chunks(piece_len).map(sha1).collect();
+        let info = Info {
+            name: "missing_fp_test".to_owned(),
+            piece_length: piece_len as u64,
+            pieces,
+            private: false,
+            mode: FileMode::MultiFile {
+                files: vec![
+                    TorrentFile {
+                        length: file0.len() as u64,
+                        path: vec!["wanted.bin".to_owned()],
+                    },
+                    TorrentFile {
+                        length: file1.len() as u64,
+                        path: vec!["skipped.bin".to_owned()],
+                    },
+                ],
+            },
+        };
+
+        let tmp_dir = std::env::temp_dir().join("peercraft-storage-missing-fp-test");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let mut store = FilePieceStore::new(info.clone(), &tmp_dir);
+        store.set_file_priorities(vec![FilePriority::Normal, FilePriority::Skip]);
+        store.write_verified_piece(0, &file0).unwrap();
+
+        let saved_fps = store.file_fingerprints();
+        assert!(store.check_fingerprints(&saved_fps).is_ok());
+
+        // Modifying the wanted file size returns `Modified`, not `MissingFiles`.
+        let wanted_path = tmp_dir.join("missing_fp_test").join("wanted.bin");
+        fs::write(&wanted_path, vec![0xAAu8; 32]).unwrap();
+        assert!(matches!(
+            store.check_fingerprints(&saved_fps),
+            Err(FingerprintMismatch::Modified(_))
+        ));
+
+        // Removing the wanted file returns `MissingFiles(["wanted.bin"])`.
+        fs::remove_file(&wanted_path).unwrap();
+        assert_eq!(
+            store.check_fingerprints(&saved_fps),
+            Err(FingerprintMismatch::MissingFiles(vec![
+                "wanted.bin".to_owned()
+            ]))
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

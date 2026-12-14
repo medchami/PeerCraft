@@ -921,12 +921,7 @@ impl PeercraftApp {
                         .torrents
                         .iter()
                         .filter(|t| {
-                            matches!(
-                                t.status,
-                                TorrentStatus::Stopped
-                                    | TorrentStatus::Paused
-                                    | TorrentStatus::Error
-                            )
+                            matches!(t.status, TorrentStatus::Stopped | TorrentStatus::Paused)
                         })
                         .map(|t| t.info_hash)
                         .collect();
@@ -2469,6 +2464,7 @@ impl PeercraftApp {
                                                                     ui,
                                                                     t.progress,
                                                                     t.status,
+                                                                    t.error_message.as_deref(),
                                                                     is_selected,
                                                                     dark,
                                                                 );
@@ -5237,14 +5233,31 @@ fn downloading_pill_colors(dark: bool) -> (Color32, Color32) {
 }
 
 /// Formats centered label text for the inline torrent Status progress bar.
+#[cfg(test)]
 fn format_status_bar_text(status: TorrentStatus, progress: f32) -> String {
+    format_status_bar_text_with_error(status, progress, None)
+}
+
+/// Formats centered label text for the inline torrent Status progress bar,
+/// specializing `TorrentStatus::Error` when a missing-files error is present.
+fn format_status_bar_text_with_error(
+    status: TorrentStatus,
+    progress: f32,
+    error_message: Option<&str>,
+) -> String {
     let clamped = progress.clamp(0.0, 1.0);
     match status {
         TorrentStatus::Seeding => "Seeding".to_owned(),
         TorrentStatus::Stopped | TorrentStatus::Paused if clamped >= 1.0 - 1e-4 => {
             "Finished".to_owned()
         }
-        TorrentStatus::Error => "Error".to_owned(),
+        TorrentStatus::Error => {
+            if error_message.is_some_and(|m| m.starts_with("Missing files")) {
+                "Missing files".to_owned()
+            } else {
+                "Error".to_owned()
+            }
+        }
         TorrentStatus::FetchingMetadata => "Metadata".to_owned(),
         _ => format!("{} {:.1}%", status_label(status), clamped * 100.0),
     }
@@ -5263,6 +5276,7 @@ fn paint_status_bar(
     ui: &mut egui::Ui,
     progress: f32,
     status: TorrentStatus,
+    error_message: Option<&str>,
     is_selected: bool,
     dark: bool,
 ) {
@@ -5270,12 +5284,12 @@ fn paint_status_bar(
     let pill_w = (ui.available_width() - 2.0).max(108.0).floor();
     let pill_h = ((small_sz.round() as i32 + 7) & !1).max(18) as f32;
     let desired = Vec2::new(pill_w, pill_h);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
     let rounding = CornerRadius::same(2);
     let clamped = progress.clamp(0.0, 1.0);
     let font = FontId::proportional(small_sz);
-    let text = format_status_bar_text(status, clamped);
+    let text = format_status_bar_text_with_error(status, clamped, error_message);
 
     let is_finished =
         matches!(status, TorrentStatus::Stopped | TorrentStatus::Paused) && clamped >= 1.0 - 1e-4;
@@ -5289,6 +5303,9 @@ fn paint_status_bar(
     } else if status == TorrentStatus::Error {
         painter.rect_filled(rect, rounding, theme::STATUS_ERROR_FILL);
         theme::paint_centered_galley(painter, rect, &text, font, Color32::WHITE);
+        if let Some(err) = error_message {
+            response.on_hover_text(err);
+        }
     } else {
         let (track_bg, fill_color, unfilled_text_color) = match status {
             TorrentStatus::Downloading => {
@@ -5470,6 +5487,18 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
             ui.label("");
             ui.end_row();
         });
+
+    if let Some(ref err) = t.error_message {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Error:")
+                    .color(theme::STATUS_ERROR_FILL)
+                    .strong(),
+            );
+            ui.label(RichText::new(err).color(theme::STATUS_ERROR_FILL));
+        });
+    }
 
     ui.add_space(10.0);
     theme::inspector_section_header(ui, "Torrent", dark);
@@ -7104,6 +7133,7 @@ mod tests {
             completed_at: None,
             streaming_file_index: None,
             stream_url: None,
+            error_message: None,
         };
 
         let (cs, ss) = torrent_seed_counts(&snap);
@@ -7440,6 +7470,7 @@ mod tests {
             completed_at: None,
             streaming_file_index: None,
             stream_url: None,
+            error_message: None,
         };
 
         // Unverified / rejected socket traffic shows up only on overhead, never on payload Download.
@@ -7583,6 +7614,22 @@ mod tests {
             "Checking 42.0%"
         );
         assert_eq!(format_status_bar_text(TorrentStatus::Error, 0.2), "Error");
+        assert_eq!(
+            super::format_status_bar_text_with_error(
+                TorrentStatus::Error,
+                1.0,
+                Some("Missing files: movie.mkv")
+            ),
+            "Missing files"
+        );
+        assert_eq!(
+            super::format_status_bar_text_with_error(
+                TorrentStatus::Error,
+                0.0,
+                Some("Metadata fetch failed: timeout")
+            ),
+            "Error"
+        );
         assert_eq!(format_rate_limit(0), "∞");
         assert_eq!(format_rate_limit(512), "512 kB/s");
     }
@@ -7634,6 +7681,7 @@ mod tests {
                     completed_at: None,
                     streaming_file_index: None,
                     stream_url: None,
+                    error_message: None,
                 }
             };
 

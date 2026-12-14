@@ -3516,6 +3516,7 @@ mod tests {
             completed_at: None,
             streaming_file_index: None,
             stream_url: None,
+            error_message: None,
         };
 
         let files = vec![

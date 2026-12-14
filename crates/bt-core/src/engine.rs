@@ -337,6 +337,8 @@ pub struct TorrentSnapshot {
     pub streaming_file_index: Option<usize>,
     /// Local loopback HTTP streaming URL while streaming is active, if any.
     pub stream_url: Option<String>,
+    /// Human-readable error detail when `status == TorrentStatus::Error` (e.g., missing files).
+    pub error_message: Option<String>,
 }
 
 impl TorrentSnapshot {

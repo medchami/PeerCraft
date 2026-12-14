@@ -41,7 +41,7 @@ use bt_net::{
     PeerConnection, PeerStream, ProxyConfig, UtpMux, UtpStream, WireCounters,
     LSD_ANNOUNCE_INTERVAL, LSD_MIN_SPACING, LSD_MULTICAST_V6, LSD_PORT,
 };
-use bt_storage::{FilePieceStore, PieceStore};
+use bt_storage::{FilePieceStore, FingerprintMismatch, PieceStore};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -991,6 +991,20 @@ fn lock_mapped_port(mapped: &SharedMappedPort) -> std::sync::MutexGuard<'_, Opti
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct PreservedFastResume {
+    bitfield_bytes: Vec<u8>,
+    fingerprints: Vec<(u64, u64)>,
+    downloaded_bytes: u64,
+}
+
+fn format_missing_files_error(missing: &[String]) -> String {
+    match missing {
+        [] => "Missing files".to_owned(),
+        [only] => format!("Missing files: {only}"),
+        [first, rest @ ..] => format!("Missing files: {first} (+{} more)", rest.len()),
+    }
+}
+
 struct ManagedTorrent {
     snapshot: TorrentSnapshot,
     desired_status: TorrentStatus,
@@ -1003,6 +1017,7 @@ struct ManagedTorrent {
     shared: Option<Arc<Mutex<SharedDownloadState>>>,
     task: Option<JoinHandle<()>>,
     metadata_ctrl_tx: Option<mpsc::UnboundedSender<MetadataControl>>,
+    preserved_fast_resume: Option<PreservedFastResume>,
     started_at: Instant,
 }
 
@@ -2607,14 +2622,14 @@ impl TorrentEngine {
                 for saved in initial_session.torrents {
                     let desired_after_check = match saved.status {
                         TorrentStatus::Paused => TorrentStatus::Paused,
-                        TorrentStatus::Stopped => TorrentStatus::Stopped,
+                        TorrentStatus::Stopped | TorrentStatus::Error => TorrentStatus::Stopped,
                         _ => TorrentStatus::Downloading,
                     };
                     let opts = AddTorrentOptions {
                         download_dir: saved.download_dir,
                         start_torrent: !matches!(
                             saved.status,
-                            TorrentStatus::Paused | TorrentStatus::Stopped
+                            TorrentStatus::Paused | TorrentStatus::Stopped | TorrentStatus::Error
                         ),
                         skip_hash_check: false,
                         add_to_top: false,
@@ -3835,11 +3850,15 @@ impl TorrentEngine {
                                     });
                                     let prev_desired = match entry.snapshot.status {
                                         TorrentStatus::Paused => TorrentStatus::Paused,
-                                        TorrentStatus::Stopped => TorrentStatus::Stopped,
+                                        TorrentStatus::Stopped | TorrentStatus::Error => {
+                                            TorrentStatus::Stopped
+                                        }
                                         TorrentStatus::Checking => entry.desired_status,
                                         _ => TorrentStatus::Downloading,
                                     };
                                     entry.desired_status = prev_desired;
+                                    entry.preserved_fast_resume = None;
+                                    entry.snapshot.error_message = None;
                                     let num_pieces = {
                                         let mut st = lock_state(shared);
                                         st.cancel_current_run();
@@ -3921,10 +3940,14 @@ impl TorrentEngine {
                                         });
                                         let prev_desired = match entry.snapshot.status {
                                             TorrentStatus::Paused => TorrentStatus::Paused,
-                                            TorrentStatus::Stopped => TorrentStatus::Stopped,
+                                            TorrentStatus::Stopped | TorrentStatus::Error => {
+                                                TorrentStatus::Stopped
+                                            }
                                             TorrentStatus::Checking => entry.desired_status,
                                             _ => TorrentStatus::Downloading,
                                         };
+                                        entry.preserved_fast_resume = None;
+                                        entry.snapshot.error_message = None;
                                         let torrent_name = {
                                             let mut st = lock_state(shared);
                                             st.cancel_current_run();
@@ -4623,6 +4646,22 @@ impl TorrentEngine {
                                             }
                                         }
                                         should_persist = true;
+                                    } else if entry.snapshot.status == TorrentStatus::Error
+                                        && entry.shared.is_some()
+                                    {
+                                        let reason = entry
+                                            .snapshot
+                                            .error_message
+                                            .clone()
+                                            .unwrap_or_else(|| "files unavailable".to_owned());
+                                        let msg = format!(
+                                            "{reason}; run Force Recheck, Set Location, or Remove the torrent"
+                                        );
+                                        log_event(&event_tx_bg, info_hash, format!("[error] {msg}"));
+                                        let _ = event_tx_bg.send(EngineEvent::Error {
+                                            info_hash: Some(info_hash),
+                                            message: msg,
+                                        });
                                     } else if matches!(
                                         entry.snapshot.status,
                                         TorrentStatus::Paused
@@ -4682,6 +4721,7 @@ impl TorrentEngine {
                                         } else if entry.task.is_none() {
                                             entry.desired_status = TorrentStatus::Downloading;
                                             entry.snapshot.status = TorrentStatus::FetchingMetadata;
+                                            entry.snapshot.error_message = None;
                                             log_event(
                                                 &event_tx_bg,
                                                 info_hash,
@@ -4735,6 +4775,17 @@ impl TorrentEngine {
                                     let _ = reply.send(Err("torrent not found".to_owned()));
                                     continue;
                                 };
+                                if entry.snapshot.status == TorrentStatus::Error {
+                                    let reason = entry
+                                        .snapshot
+                                        .error_message
+                                        .clone()
+                                        .unwrap_or_else(|| "torrent is in an error state".to_owned());
+                                    let _ = reply.send(Err(format!(
+                                        "{reason}; run Force Recheck or Set Location first"
+                                    )));
+                                    continue;
+                                }
                                 let Some(shared) = entry.shared.clone() else {
                                     let _ = reply.send(Err(
                                         "torrent metadata is not ready yet".to_owned(),
@@ -5337,6 +5388,8 @@ impl TorrentEngine {
                                     entry.snapshot.peers.clear();
                                     entry.snapshot.connected_peers = 0;
                                     entry.snapshot.status = TorrentStatus::Error;
+                                    entry.snapshot.error_message =
+                                        Some(format!("Metadata fetch failed: {message}"));
                                     let _ = event_tx_bg.send(EngineEvent::Error {
                                         info_hash: Some(info_hash),
                                         message: format!(
@@ -5777,22 +5830,39 @@ fn prepare_persist_job(
             } else {
                 m.snapshot.status
             };
-            let (verified_bitfield, store_for_fp, downloaded_bytes, enable_dht) =
-                if let Some(ref shared) = m.shared {
+            let (verified_bitfield, store_for_fp, preserved_fps, downloaded_bytes, enable_dht) =
+                if let Some(ref preserved) = m.preserved_fast_resume {
+                    let dht_flag = m
+                        .shared
+                        .as_ref()
+                        .map(|shared| {
+                            let st = lock_state(shared);
+                            st.properties.enable_dht && !st.meta.info.private
+                        })
+                        .unwrap_or(m.snapshot.properties.enable_dht);
+                    (
+                        Some(preserved.bitfield_bytes.clone()),
+                        None,
+                        preserved.fingerprints.clone(),
+                        preserved.downloaded_bytes,
+                        dht_flag,
+                    )
+                } else if let Some(ref shared) = m.shared {
                     let st = lock_state(shared);
                     let dht_flag = st.properties.enable_dht && !st.meta.info.private;
                     if st.checked_on_disk {
                         (
                             Some(st.our_bitfield.as_bytes().to_vec()),
                             Some(st.store.clone()),
+                            Vec::new(),
                             st.downloaded_bytes,
                             dht_flag,
                         )
                     } else {
-                        (None, None, 0, dht_flag)
+                        (None, None, Vec::new(), 0, dht_flag)
                     }
                 } else {
-                    (None, None, 0, m.snapshot.properties.enable_dht)
+                    (None, None, Vec::new(), 0, m.snapshot.properties.enable_dht)
                 };
             if let Some(store) = store_for_fp {
                 fingerprint_stores.push((idx, store));
@@ -5809,7 +5879,7 @@ fn prepare_persist_job(
                 selected_files: m.selected_files.clone(),
                 file_priorities: m.file_priorities.clone(),
                 verified_bitfield,
-                file_fingerprints: Vec::new(),
+                file_fingerprints: preserved_fps,
                 downloaded_bytes,
                 custom_trackers,
                 sequential_download: m.snapshot.sequential_download,
@@ -6365,6 +6435,7 @@ fn handle_add_magnet(
                 completed_at: None,
                 streaming_file_index: None,
                 stream_url: None,
+                error_message: None,
             };
             let (task, metadata_ctrl_tx) = if options.start_torrent {
                 log_event(
@@ -6421,6 +6492,7 @@ fn handle_add_magnet(
                     shared: None,
                     task,
                     metadata_ctrl_tx,
+                    preserved_fast_resume: None,
                     started_at: Instant::now(),
                 },
             );
@@ -6560,8 +6632,12 @@ fn add_torrent_bytes_with_desired(
             );
 
             // Fast-resume check: if saved bitfield + file (size, mtime) fingerprints all match
-            // on disk, restore immediately without full SHA-1 re-hashing.
+            // on disk, restore immediately without full SHA-1 re-hashing. If previously verified
+            // files are missing on disk, enter `TorrentStatus::Error` instead of silently
+            // re-downloading deleted/unmounted content.
             let mut fast_resumed = false;
+            let mut missing_files_error: Option<String> = None;
+            let mut preserved_fast_resume: Option<PreservedFastResume> = None;
             let mut initial_bf = Bitfield::new(num_pieces);
             let mut initial_downloaded = 0u64;
             if let Some(fr) = fast_resume {
@@ -6578,6 +6654,7 @@ fn add_torrent_bytes_with_desired(
                         );
                     }
                     Some(bf) => {
+                        let had_verified_data = bf.count_ones() > 0 || fr.downloaded_bytes > 0;
                         let mut st = lock_state(&shared);
                         match st.store.check_fingerprints(&fr.fingerprints) {
                             Ok(()) => {
@@ -6609,6 +6686,35 @@ fn add_torrent_bytes_with_desired(
                                     ),
                                 );
                             }
+                            Err(FingerprintMismatch::MissingFiles(missing))
+                                if had_verified_data =>
+                            {
+                                let err_msg = format_missing_files_error(&missing);
+                                st.our_bitfield = bf.clone();
+                                st.notify_piece_state_changed();
+                                st.downloaded_bytes = fr.downloaded_bytes.min(total_bytes);
+                                st.checked_on_disk = false;
+                                st.status = TorrentStatus::Error;
+                                initial_bf = bf;
+                                initial_downloaded = st.downloaded_bytes;
+                                preserved_fast_resume = Some(PreservedFastResume {
+                                    bitfield_bytes: initial_bf.as_bytes().to_vec(),
+                                    fingerprints: fr.fingerprints,
+                                    downloaded_bytes: initial_downloaded,
+                                });
+                                missing_files_error = Some(err_msg.clone());
+                                log_event(
+                                    event_tx,
+                                    info_hash,
+                                    format!(
+                                        "[fast-resume] {err_msg}; torrent paused in Error state (use Force Recheck, Set Location, or Remove)"
+                                    ),
+                                );
+                                let _ = event_tx.send(EngineEvent::Error {
+                                    info_hash: Some(info_hash),
+                                    message: err_msg,
+                                });
+                            }
                             Err(reason) => {
                                 log_event(
                                     event_tx,
@@ -6623,8 +6729,11 @@ fn add_torrent_bytes_with_desired(
                 }
             }
 
-            let skip_check = options.skip_hash_check || fast_resumed;
-            let initial_status = if fast_resumed {
+            let skip_check =
+                options.skip_hash_check || fast_resumed || missing_files_error.is_some();
+            let initial_status = if missing_files_error.is_some() {
+                TorrentStatus::Error
+            } else if fast_resumed {
                 lock_state(&shared).status
             } else if options.skip_hash_check {
                 let mut st = lock_state(&shared);
@@ -6679,14 +6788,17 @@ fn add_torrent_bytes_with_desired(
                 completed_at: initial_completed_at,
                 streaming_file_index: None,
                 stream_url: None,
+                error_message: missing_files_error,
             };
             // Always run worker if checking is needed (even when desired_after_check is Paused/Stopped)
             // so on-disk verified percentage is calculated smoothly before resting in Paused/Stopped.
-            let should_spawn = !skip_check
-                || !matches!(
-                    desired_after_check,
-                    TorrentStatus::Paused | TorrentStatus::Stopped
-                );
+            // Never spawn a worker when the torrent starts in Error (e.g., missing files).
+            let should_spawn = initial_status != TorrentStatus::Error
+                && (!skip_check
+                    || !matches!(
+                        desired_after_check,
+                        TorrentStatus::Paused | TorrentStatus::Stopped
+                    ));
             let task = if should_spawn {
                 Some(spawn_torrent_worker(
                     Arc::clone(&shared),
@@ -6716,6 +6828,7 @@ fn add_torrent_bytes_with_desired(
                     shared: Some(shared),
                     task,
                     metadata_ctrl_tx: None,
+                    preserved_fast_resume,
                     started_at: Instant::now(),
                 },
             );
@@ -18850,6 +18963,176 @@ mod tests {
         assert!(engine.shutdown_with_timeout(Duration::from_secs(2)).await);
         task_a.abort();
         task_b.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn deleted_torrent_content_enters_missing_files_error_instead_of_redownloading() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-missing-files-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let download_dir = tmp_dir.join("downloads");
+        fs::create_dir_all(&download_dir).unwrap();
+        let session_path = tmp_dir.join("session.bencode");
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let piece_len = 32 * 1024usize;
+        let mut pieces_cat = Vec::with_capacity(40);
+        for chunk in payload.chunks(piece_len) {
+            pieces_cat.extend_from_slice(&bt_core::sha1(chunk));
+        }
+        let mut info = std::collections::BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"movie.bin".to_vec()));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_cat));
+        let mut root = std::collections::BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"http://127.0.0.1:9/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let torrent_bytes = BencodeValue::Dict(root).encode();
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+        let content_path = download_dir.join("movie.bin");
+        fs::write(&content_path, &payload).unwrap();
+
+        // Phase 1: Add torrent with existing file on disk, verify 100% Seeding, and shut down
+        // so `session.bencode` persists verified bitfield + file fingerprints.
+        {
+            let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+            let mut snap_rx = engine.snapshots();
+            engine
+                .send(EngineCommand::AddTorrentBytes {
+                    bytes: torrent_bytes.clone(),
+                    download_dir: download_dir.clone(),
+                })
+                .await
+                .unwrap();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if snap
+                        .torrents
+                        .iter()
+                        .any(|t| t.info_hash == info_hash && t.status == TorrentStatus::Seeding)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("initial torrent must reach Seeding");
+
+            assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        }
+
+        // Delete the torrent content from disk while the app is closed.
+        fs::remove_file(&content_path).unwrap();
+
+        // Phase 2: Restart engine -> must enter `TorrentStatus::Error` with "Missing files",
+        // NOT automatically start downloading, and `Resume` must not override the error.
+        {
+            let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+            let mut snap_rx = engine.snapshots();
+
+            let errored = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                        if t.status == TorrentStatus::Error {
+                            break t.clone();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("restarted torrent with deleted content must enter Error state");
+
+            assert!(
+                errored
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("Missing files:")),
+                "expected Missing files error_message, got: {:?}",
+                errored.error_message
+            );
+
+            // Calling Resume must keep the torrent in Error (never silently re-download).
+            engine.send(EngineCommand::Resume(info_hash)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let after_resume = snap_rx.borrow_and_update().clone();
+            let t = after_resume
+                .torrents
+                .iter()
+                .find(|t| t.info_hash == info_hash)
+                .expect("torrent present");
+            assert_eq!(t.status, TorrentStatus::Error);
+            assert!(!content_path.exists());
+
+            // Shut down without fixing — preserved fingerprints must survive persistence.
+            assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        }
+
+        // Phase 3: Restart a second time with files still missing -> must STILL stay in Error,
+        // and ForceRecheck must clear the error and settle in Stopped at 0%.
+        {
+            let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+            let mut snap_rx = engine.snapshots();
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if snap.torrents.iter().any(|t| {
+                        t.info_hash == info_hash
+                            && t.status == TorrentStatus::Error
+                            && t.error_message
+                                .as_deref()
+                                .is_some_and(|m| m.starts_with("Missing files:"))
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("second restart must still report Missing files");
+
+            engine
+                .send(EngineCommand::ForceRecheck(info_hash))
+                .await
+                .unwrap();
+
+            let rechecked = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                        if t.status == TorrentStatus::Stopped {
+                            break t.clone();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("ForceRecheck on missing-files torrent must settle in Stopped");
+
+            assert_eq!(rechecked.error_message, None);
+            assert_eq!(rechecked.completed_pieces, 0);
+            assert!(!content_path.exists());
+
+            assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        }
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
