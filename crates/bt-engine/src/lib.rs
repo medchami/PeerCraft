@@ -8948,7 +8948,8 @@ async fn handle_inbound_seeding_peer(
                 begin,
                 length,
             } => {
-                if !peer_state.am_choking && length > 0 && length <= DEFAULT_BLOCK_SIZE {
+                if !peer_state.am_choking && length > 0 && (length as usize) <= MAX_UPLOAD_BLOCK_LEN
+                {
                     if !acquire_bandwidth_for_peer(
                         &shared,
                         &settings,
@@ -10815,6 +10816,9 @@ async fn run_peer_session(
                 peer_state.am_interested = false;
                 interested_sent = false;
             }
+            if sync_choke_state(&mut conn, &mut peer_state, &mut choke_rx).await? {
+                last_sent = Instant::now();
+            }
             let msg = tokio::select! {
                 _ = cancel_rx.changed() => {
                     break;
@@ -10828,6 +10832,12 @@ async fn run_peer_session(
                     break;
                 }
                 Ok(()) = priority_rx.changed() => {
+                    continue;
+                }
+                Ok(()) = choke_rx.changed() => {
+                    if sync_choke_state(&mut conn, &mut peer_state, &mut choke_rx).await? {
+                        last_sent = Instant::now();
+                    }
                     continue;
                 }
                 have_res = have_rx.recv() => {

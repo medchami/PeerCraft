@@ -1454,3 +1454,216 @@ async fn characterize_download_immediate_dht_and_pex_with_private_suppression() 
     dht_task.abort();
     engine.send(EngineCommand::Shutdown).await.unwrap();
 }
+
+/// Regression test: an outbound seeding peer that starts choked (because all upload slots are
+/// currently occupied) MUST wake up on `choke_rx.changed()` and send `PeerMessage::Unchoke`
+/// when a slot opens, and send `PeerMessage::Choke` when upload slots are later reduced.
+#[tokio::test]
+async fn outbound_seeding_peer_receives_unchoke_when_slot_opens() {
+    use bt_core::extension::{
+        ExtendedHandshake, PexMessage, EXTENDED_HANDSHAKE_ID, LOCAL_UT_PEX_ID,
+    };
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+
+    let engine = TorrentEngine::spawn(0);
+    let listen_addr = engine.listen_addr().expect("engine must bind TCP listener");
+    let mut events = engine.subscribe_events();
+
+    let settings = bt_core::EngineSettings {
+        upload_slots_per_torrent: 1,
+        ..Default::default()
+    };
+    engine
+        .send(EngineCommand::UpdateSettings(Box::new(settings)))
+        .await
+        .unwrap();
+
+    let payload = vec![0xD5u8; DEFAULT_BLOCK_SIZE as usize];
+    let torrent_bytes = build_torrent("outbound_choker.bin", &payload, DEFAULT_BLOCK_SIZE as usize);
+    let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+    let info_hash = meta.info_hash;
+
+    let tmp = TempDirGuard::new("outbound-choker");
+    fs::write(tmp.0.join("outbound_choker.bin"), &payload).unwrap();
+
+    engine
+        .send(EngineCommand::AddTorrentBytes {
+            bytes: torrent_bytes,
+            download_dir: tmp.0.clone(),
+        })
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(EngineEvent::StatusChanged {
+                info_hash: h,
+                status: TorrentStatus::Seeding,
+            }) = events.recv().await
+            {
+                if h == info_hash {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("torrent should enter Seeding");
+
+    // 1. Inbound peer1 takes the single upload slot.
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, listen_addr.port()));
+    let mut peer1 = PeerConnection::connect(target, info_hash, *b"-qB4650-SLOT00000001")
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(3), peer1.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+    peer1.send(&PeerMessage::Interested).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match peer1.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Unchoke => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("peer1 should immediately acquire the sole upload slot");
+
+    // 2. Introduce an outbound leecher via ut_pex so the engine dials it while Seeding.
+    let outbound_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(outbound_v4) = outbound_listener.local_addr().unwrap() else {
+        panic!("expected IPv4 listener");
+    };
+
+    peer1
+        .send(&PeerMessage::Extended {
+            id: EXTENDED_HANDSHAKE_ID,
+            payload: ExtendedHandshake::local_with_pex(None, true).encode(),
+        })
+        .await
+        .unwrap();
+    let pex = PexMessage {
+        added: vec![outbound_v4],
+        added_flags: vec![0x00],
+        added6: Vec::new(),
+        added6_flags: Vec::new(),
+        dropped: Vec::new(),
+        dropped6: Vec::new(),
+    };
+    peer1
+        .send(&PeerMessage::Extended {
+            id: LOCAL_UT_PEX_ID,
+            payload: pex.encode(),
+        })
+        .await
+        .unwrap();
+
+    let (stream, _) = timeout(Duration::from_secs(5), outbound_listener.accept())
+        .await
+        .expect("engine should dial PEX-discovered leecher while seeding")
+        .unwrap();
+    let mut outbound_leecher = PeerConnection::accept(stream, info_hash, *b"-qB4650-OUTSEED00001")
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        timeout(Duration::from_secs(3), outbound_leecher.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+
+    // Outbound leecher sends Interested while peer1 holds the sole slot -> must stay choked.
+    outbound_leecher
+        .send(&PeerMessage::Interested)
+        .await
+        .unwrap();
+    let premature_unchoke = timeout(Duration::from_millis(250), async {
+        loop {
+            match outbound_leecher.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Unchoke => break true,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        premature_unchoke.is_err(),
+        "outbound leecher must stay choked while peer1 holds the sole upload slot"
+    );
+
+    // 3. Disconnect peer1 so the choker frees the slot and unchokes outbound_leecher asynchronously.
+    drop(peer1);
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match outbound_leecher.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Unchoke => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("outbound seeding peer must receive Unchoke once upload slot frees up");
+
+    // 4. Verify the newly unchoked outbound leecher can actually download a block.
+    outbound_leecher
+        .send(&PeerMessage::Request {
+            index: 0,
+            begin: 0,
+            length: DEFAULT_BLOCK_SIZE,
+        })
+        .await
+        .unwrap();
+    let piece = timeout(Duration::from_secs(3), async {
+        loop {
+            match outbound_leecher.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("outbound leecher should receive requested Piece block");
+    assert_eq!(
+        piece,
+        PeerMessage::Piece {
+            index: 0,
+            begin: 0,
+            block: payload,
+        }
+    );
+
+    // 5. Reduce upload slots to 0 -> outbound seeding peer must receive Choke.
+    let zero_slots = bt_core::EngineSettings {
+        upload_slots_per_torrent: 0,
+        ..Default::default()
+    };
+    engine
+        .send(EngineCommand::UpdateSettings(Box::new(zero_slots)))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match outbound_leecher.recv().await.unwrap() {
+                PeerMessage::Extended { .. } => continue,
+                PeerMessage::Choke => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("outbound seeding peer must receive Choke when upload_slots_per_torrent becomes 0");
+
+    engine.send(EngineCommand::Shutdown).await.unwrap();
+}
