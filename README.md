@@ -7,7 +7,7 @@
 A fast, lightweight, pure-Rust BitTorrent desktop client and CLI built with [`egui`](https://github.com/emilk/egui) / `eframe` and `tokio`, featuring a classic BitTorrent-style interface and a strict layered Cargo workspace architecture.
 
 <p>
-<img width="1250" height="867" alt="image" src="https://github.com/user-attachments/assets/51ec6b88-13d4-46bd-ad76-07fa1b44f5b1" />
+<img width="1315" height="858" alt="image" src="https://github.com/user-attachments/assets/30461fe0-1d7b-4552-9dff-572677ef3481" />
 
 </p>
 
