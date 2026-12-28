@@ -15936,8 +15936,7 @@ mod tests {
         .expect("expected 3-strike bad-peer disconnect with 300s cooldown");
 
         let bad_listener = bad_peer_task.await.unwrap();
-        engine.send(EngineCommand::Shutdown).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
 
         // Verify `session.bencode` persisted 127.0.0.1 strike count and future expiry.
         let persisted = load_session_state(&session_path);
@@ -15957,7 +15956,7 @@ mod tests {
         );
 
         tracker_task.abort();
-        engine2.send(EngineCommand::Shutdown).await.unwrap();
+        assert!(engine2.shutdown_with_timeout(Duration::from_secs(3)).await);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
