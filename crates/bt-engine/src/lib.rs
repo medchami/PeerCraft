@@ -31,8 +31,8 @@ use bt_core::{
     BencodeValue, Bitfield, BlockSpec, EncryptionMode, EngineCommand, EngineEvent, EngineSettings,
     EngineSnapshot, FileMode, FilePriority, FileSnapshot, InfoHash, MagnetLink, Metainfo, PeerId,
     PeerMessage, PeerSnapshot, PeerState, PiecePicker, ProxyType, SpeedWindow, StreamCursor,
-    TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus, TrackerSnapshot,
-    TransferHistory, TransportMode, DEFAULT_BLOCK_SIZE,
+    SuperSeeder, TorrentPriority, TorrentProperties, TorrentSnapshot, TorrentStatus,
+    TrackerSnapshot, TransferHistory, TransportMode, DEFAULT_BLOCK_SIZE,
 };
 use bt_net::{
     announce_counted_with_proxy, announce_with_proxy, bind_tcp_v6_only, bind_udp_v6_only,
@@ -1021,6 +1021,14 @@ struct ManagedTorrent {
     started_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SuperSeedEvent {
+    /// Offer the next BEP 16 super-seed piece to this specific peer.
+    OfferNext(SocketAddr),
+    /// Super-seeding was disabled: advertise all remaining pieces to connected peers.
+    Disabled,
+}
+
 struct SharedDownloadState {
     meta: Metainfo,
     store: FilePieceStore,
@@ -1122,6 +1130,8 @@ struct SharedDownloadState {
     transport_mode_tx: Arc<watch::Sender<TransportMode>>,
     torrent_down_limiter: TokenBucketLimiter,
     torrent_up_limiter: TokenBucketLimiter,
+    super_seeder: SuperSeeder,
+    super_seed_tx: broadcast::Sender<SuperSeedEvent>,
     traffic: SharedTraffic,
     lsd_announce_tx: mpsc::Sender<InfoHash>,
     utp_mux: Option<UtpMux>,
@@ -1142,6 +1152,10 @@ impl SharedDownloadState {
                 | TorrentStatus::Queued
                 | TorrentStatus::Error
         )
+    }
+
+    fn is_super_seeding(&self) -> bool {
+        self.properties.initial_seeding && self.our_bitfield.is_complete()
     }
 
     fn is_local_peer(&self, addr: SocketAddr) -> bool {
@@ -3216,6 +3230,7 @@ impl TorrentEngine {
                                         let trigger_lsd = {
                                             let mut st = lock_state(shared);
                                             let was_lpd = st.properties.enable_lpd;
+                                            let was_super = st.properties.initial_seeding;
                                             st.torrent_down_limiter.set_rate_bps(
                                                 props.max_download_kbps.saturating_mul(1024),
                                             );
@@ -3225,6 +3240,13 @@ impl TorrentEngine {
                                             st.meta.announce_list = dedup_tiers;
                                             st.trackers = new_trackers;
                                             st.properties = props;
+                                            if was_super && !st.properties.initial_seeding {
+                                                let _ = st
+                                                    .super_seed_tx
+                                                    .send(SuperSeedEvent::Disabled);
+                                            } else if !was_super && st.properties.initial_seeding {
+                                                st.super_seeder.clear();
+                                            }
                                             !was_lpd && st.properties.enable_lpd
                                         };
                                         if trigger_lsd
@@ -6139,6 +6161,7 @@ fn build_shared_state_with_properties(
     let down_limit_bps = properties.max_download_kbps.saturating_mul(1024);
     let up_limit_bps = properties.max_upload_kbps.saturating_mul(1024);
     let (have_tx, _) = broadcast::channel(256);
+    let (super_seed_tx, _) = broadcast::channel(256);
     let (block_event_tx, _) = broadcast::channel(512);
     let (peer_feed_tx, _) = broadcast::channel(256);
     let (holepunch_dial_tx, _) = broadcast::channel(64);
@@ -6219,6 +6242,8 @@ fn build_shared_state_with_properties(
         transport_mode_tx: res.transport_mode_tx,
         torrent_down_limiter: TokenBucketLimiter::new(down_limit_bps),
         torrent_up_limiter: TokenBucketLimiter::new(up_limit_bps),
+        super_seeder: SuperSeeder::new(num_pieces),
+        super_seed_tx,
         traffic: res.traffic,
         lsd_announce_tx: res.lsd_announce_tx,
         utp_mux: res.utp_mux,
@@ -7831,7 +7856,12 @@ async fn serve_upload_request(
     }
     let store_opt = {
         let st = lock_state(shared);
-        if st.our_bitfield.has_piece(req.piece_index as usize) {
+        if st.our_bitfield.has_piece(req.piece_index as usize)
+            && (!st.is_super_seeding()
+                || st
+                    .super_seeder
+                    .is_piece_allowed_for_peer(addr, req.piece_index))
+        {
             Some(st.store.clone())
         } else {
             None
@@ -8920,6 +8950,53 @@ fn effective_pipeline_depth(
     compute_pipeline_depth(effective_rate, active_peers)
 }
 
+/// Handles a BEP 16 `SuperSeedEvent` for a connected seeding peer, returning `true`
+/// if one or more `Have` messages were sent.
+async fn handle_super_seed_event(
+    conn: &mut PeerConnection,
+    addr: SocketAddr,
+    peer_state: &PeerState,
+    super_seeded_mode: &mut bool,
+    event: SuperSeedEvent,
+    shared: &Arc<Mutex<SharedDownloadState>>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    match event {
+        SuperSeedEvent::OfferNext(target) if target == addr => {
+            let next_piece = {
+                let mut st = lock_state(shared);
+                if st.is_super_seeding() {
+                    let now_ms = st.now_ms();
+                    let avail = st.availability.clone();
+                    st.super_seeder
+                        .offer_piece(addr, &peer_state.bitfield, &avail, now_ms)
+                } else {
+                    None
+                }
+            };
+            if let Some(piece_idx) = next_piece {
+                conn.send(&PeerMessage::Have(piece_idx)).await?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        SuperSeedEvent::Disabled if *super_seeded_mode => {
+            *super_seeded_mode = false;
+            let remaining = {
+                let mut st = lock_state(shared);
+                let pieces = st.super_seeder.unadvertised_pieces(addr, &st.our_bitfield);
+                st.super_seeder.on_peer_disconnected(addr);
+                pieces
+            };
+            let sent_any = !remaining.is_empty();
+            for piece_idx in remaining {
+                conn.send(&PeerMessage::Have(piece_idx)).await?;
+            }
+            Ok(sent_any)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Isolated inbound peer seeding handler driven solely by `TcpListener` accepts.
 ///
 /// Completely separate from the outbound download loop (`run_peer_session`).
@@ -8942,8 +9019,11 @@ async fn handle_inbound_seeding_peer(
         num_pieces,
         bitfield_bytes,
         has_any,
+        mut super_seeded_mode,
+        initial_super_piece,
         current_status,
         mut have_rx,
+        mut super_seed_rx,
         run_gen,
         mut cancel_rx,
         mut transport_mode_rx,
@@ -8972,12 +9052,25 @@ async fn handle_inbound_seeding_peer(
         );
         let choke_rx = st.choker.register_peer(addr);
         let (session_id, holepunch_rx) = st.register_peer_session(addr);
+        let num_pieces = st.meta.num_pieces();
+        let super_seeding = st.is_super_seeding();
+        let initial_super_piece = if super_seeding {
+            let now_ms = st.now_ms();
+            let avail = st.availability.clone();
+            let empty_bf = Bitfield::new(num_pieces);
+            st.super_seeder.offer_piece(addr, &empty_bf, &avail, now_ms)
+        } else {
+            None
+        };
         (
-            st.meta.num_pieces(),
+            num_pieces,
             st.our_bitfield.as_bytes().to_vec(),
             st.our_bitfield.count_ones() > 0,
+            super_seeding,
+            initial_super_piece,
             st.status,
             st.have_tx.subscribe(),
+            st.super_seed_tx.subscribe(),
             st.run_generation,
             st.cancel_tx.subscribe(),
             transport_mode_rx,
@@ -9001,7 +9094,11 @@ async fn handle_inbound_seeding_peer(
     log_event(&event_tx, info_hash, inbound_log);
     emit_state_update_for_gen(&shared, info_hash, current_status, run_gen, &internal_tx);
 
-    if has_any {
+    if super_seeded_mode {
+        if let Some(piece_idx) = initial_super_piece {
+            conn.send(&PeerMessage::Have(piece_idx)).await?;
+        }
+    } else if has_any {
         conn.send(&PeerMessage::Bitfield(bitfield_bytes)).await?;
     }
 
@@ -9066,8 +9163,27 @@ async fn handle_inbound_seeding_peer(
             }
             have_res = have_rx.recv() => {
                 if let Ok(piece_idx) = have_res {
-                    conn.send(&PeerMessage::Have(piece_idx)).await?;
-                    last_sent = Instant::now();
+                    if !super_seeded_mode {
+                        conn.send(&PeerMessage::Have(piece_idx)).await?;
+                        last_sent = Instant::now();
+                    }
+                }
+                continue;
+            }
+            ss_res = super_seed_rx.recv() => {
+                if let Ok(ev) = ss_res {
+                    if handle_super_seed_event(
+                        &mut conn,
+                        addr,
+                        &peer_state,
+                        &mut super_seeded_mode,
+                        ev,
+                        &shared,
+                    )
+                    .await?
+                    {
+                        last_sent = Instant::now();
+                    }
                 }
                 continue;
             }
@@ -9233,6 +9349,7 @@ async fn handle_inbound_seeding_peer(
     let global_slots = lock_settings(&settings).upload_slots_per_torrent;
     let status = {
         let mut st = lock_state(&shared);
+        st.super_seeder.on_peer_disconnected(addr);
         if st.unregister_peer_session(addr, session_id) {
             let seeding = st.our_bitfield.is_complete();
             let slots = effective_upload_slots(&st, global_slots);
@@ -10880,7 +10997,10 @@ async fn run_peer_session(
         num_pieces,
         our_bf_bytes,
         has_any,
+        mut super_seeded_mode,
+        initial_super_piece,
         mut have_rx,
+        mut super_seed_rx,
         mut priority_rx,
         cur_status,
         mut choke_rx,
@@ -10909,11 +11029,24 @@ async fn run_peer_session(
         let choke_rx = st.choker.register_peer(addr);
         let (session_id, holepunch_rx) = st.register_peer_session(addr);
         st.outbound_peers.insert(addr);
+        let num_pieces = st.meta.num_pieces();
+        let super_seeding = st.is_super_seeding();
+        let initial_super_piece = if super_seeding {
+            let now_ms = st.now_ms();
+            let avail = st.availability.clone();
+            let empty_bf = Bitfield::new(num_pieces);
+            st.super_seeder.offer_piece(addr, &empty_bf, &avail, now_ms)
+        } else {
+            None
+        };
         (
-            st.meta.num_pieces(),
+            num_pieces,
             st.our_bitfield.as_bytes().to_vec(),
             st.our_bitfield.count_ones() > 0,
+            super_seeding,
+            initial_super_piece,
             st.have_tx.subscribe(),
+            st.super_seed_tx.subscribe(),
             st.priority_tx.subscribe(),
             st.status,
             choke_rx,
@@ -10924,7 +11057,12 @@ async fn run_peer_session(
     emit_state_update_for_gen(&shared, info_hash, cur_status, run_gen, &internal_tx);
 
     // BEP 3: Bitfield MUST be sent immediately after handshake before any other message.
-    if has_any {
+    // BEP 16: When super-seeding, hide the full bitfield and advertise one rare piece via `Have`.
+    if super_seeded_mode {
+        if let Some(piece_idx) = initial_super_piece {
+            conn.send(&PeerMessage::Have(piece_idx)).await?;
+        }
+    } else if has_any {
         conn.send(&PeerMessage::Bitfield(our_bf_bytes)).await?;
     }
 
@@ -11042,6 +11180,23 @@ async fn run_peer_session(
                         && send_holepunch_msg(&mut conn, remote_ut_holepunch_id, &hp_msg).await?
                     {
                         last_sent = Instant::now();
+                    }
+                    continue;
+                }
+                ss_res = super_seed_rx.recv() => {
+                    if let Ok(ev) = ss_res {
+                        if handle_super_seed_event(
+                            &mut conn,
+                            addr,
+                            &peer_state,
+                            &mut super_seeded_mode,
+                            ev,
+                            &shared,
+                        )
+                        .await?
+                        {
+                            last_sent = Instant::now();
+                        }
                     }
                     continue;
                 }
@@ -12238,6 +12393,7 @@ async fn run_peer_session(
     let global_slots = lock_settings(&settings).upload_slots_per_torrent;
     let status_opt = {
         let mut st = lock_state(&shared);
+        st.super_seeder.on_peer_disconnected(addr);
         st.outbound_peers.remove(&addr);
         if st.unregister_peer_session(addr, session_id) {
             let seeding = st.our_bitfield.is_complete();
@@ -12340,9 +12496,26 @@ fn update_peer_and_availability(
     if matches!(msg, PeerMessage::Have(_) | PeerMessage::Bitfield(_)) {
         let mut st = lock_state(shared);
         let num_pieces = st.availability.len();
+        let super_seeding = st.is_super_seeding();
+        let solo_peer = st.peers.len() <= 1;
+        let mut newly_reported: Vec<u32> = Vec::new();
         for (i, slot) in st.availability.iter_mut().enumerate() {
             if !had_before.has_piece(i) && peer_state.bitfield.has_piece(i) {
                 *slot = slot.saturating_add(1);
+                if super_seeding {
+                    newly_reported.push(i as u32);
+                }
+            }
+        }
+        if super_seeding {
+            for piece_idx in newly_reported {
+                if let Some(unlocked_peer) = st.super_seeder.on_remote_have(addr, piece_idx) {
+                    let _ = st
+                        .super_seed_tx
+                        .send(SuperSeedEvent::OfferNext(unlocked_peer));
+                } else if solo_peer {
+                    let _ = st.super_seed_tx.send(SuperSeedEvent::OfferNext(addr));
+                }
             }
         }
         if let Some(ps) = st.peers.get_mut(&addr) {
@@ -19783,6 +19956,155 @@ mod tests {
             assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
         }
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn bep16_super_seeding_hides_bitfield_and_unlocks_next_piece_on_third_party_have() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-bep16-super-seed-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let piece_len = 16 * 1024usize;
+        let payload: Vec<u8> = (0..(piece_len * 3)).map(|i| (i % 251) as u8).collect();
+        let file_name = "super_seed.bin";
+        fs::write(tmp_dir.join(file_name), &payload).unwrap();
+
+        let torrent_bytes = build_test_torrent(
+            "http://127.0.0.1:9/announce",
+            file_name,
+            &payload,
+            piece_len,
+        );
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+
+        let engine = TorrentEngine::spawn(0);
+        let listen_port = engine
+            .listen_addr()
+            .expect("engine should bind listener")
+            .port();
+        let mut snap_rx = engine.snapshots();
+
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Wait until the engine verifies disk files and enters Seeding.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = snap_rx.borrow_and_update().clone();
+                if snap
+                    .torrents
+                    .iter()
+                    .any(|t| t.info_hash == info_hash && t.status == TorrentStatus::Seeding)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("seeder must reach Seeding");
+
+        // Enable BEP 16 super-seeding (`initial_seeding: true`).
+        engine
+            .send(EngineCommand::UpdateTorrentProperties {
+                info_hash,
+                properties: Box::new(TorrentProperties {
+                    tracker_tiers: vec![vec!["http://127.0.0.1:9/announce".to_owned()]],
+                    initial_seeding: true,
+                    ..TorrentProperties::default()
+                }),
+            })
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = snap_rx.borrow_and_update().clone();
+                if snap
+                    .torrents
+                    .iter()
+                    .any(|t| t.info_hash == info_hash && t.properties.initial_seeding)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial_seeding must be active");
+
+        let seeder_addr: SocketAddr = format!("127.0.0.1:{listen_port}").parse().unwrap();
+
+        // Connect Peer A: must NOT receive a Bitfield, must receive a single Have(p_a).
+        let mut peer_a = PeerConnection::connect(seeder_addr, info_hash, *b"-PC0300-LEECHPEER00A")
+            .await
+            .unwrap();
+        let p_a = timeout(Duration::from_secs(3), async {
+            loop {
+                match peer_a.recv().await.unwrap() {
+                    PeerMessage::Bitfield(_) => {
+                        panic!("super-seeder must not send full Bitfield");
+                    }
+                    PeerMessage::Have(p) => break p,
+                    PeerMessage::Extended { .. } | PeerMessage::KeepAlive => continue,
+                    other => panic!("unexpected initial message for Peer A: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("Peer A must receive initial super-seed Have");
+
+        // Connect Peer B: must NOT receive a Bitfield, must receive a distinct Have(p_b).
+        let mut peer_b = PeerConnection::connect(seeder_addr, info_hash, *b"-PC0300-LEECHPEER00B")
+            .await
+            .unwrap();
+        let p_b = timeout(Duration::from_secs(3), async {
+            loop {
+                match peer_b.recv().await.unwrap() {
+                    PeerMessage::Bitfield(_) => {
+                        panic!("super-seeder must not send full Bitfield");
+                    }
+                    PeerMessage::Have(p) => break p,
+                    PeerMessage::Extended { .. } | PeerMessage::KeepAlive => continue,
+                    other => panic!("unexpected initial message for Peer B: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("Peer B must receive initial super-seed Have");
+        assert_ne!(
+            p_a, p_b,
+            "super-seeder must offer distinct rare pieces to Peer A and Peer B"
+        );
+
+        // Peer B reports Have(p_a) -> proves Peer A shared p_a -> Peer A must be offered a new piece!
+        peer_b.send(&PeerMessage::Have(p_a)).await.unwrap();
+
+        let p_a2 = timeout(Duration::from_secs(3), async {
+            loop {
+                match peer_a.recv().await.unwrap() {
+                    PeerMessage::Have(p) => break p,
+                    PeerMessage::Extended { .. } | PeerMessage::KeepAlive => continue,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("Peer A must receive next Have once Peer B confirms p_a");
+        assert_ne!(p_a2, p_a);
+        assert_ne!(p_a2, p_b);
+
+        assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

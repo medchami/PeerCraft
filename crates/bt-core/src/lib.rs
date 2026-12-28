@@ -18,6 +18,7 @@ pub mod piece;
 pub mod settings;
 pub mod sha1;
 pub mod speed;
+pub mod super_seed;
 
 pub use bencode::{BencodeError, BencodeValue};
 pub use bitfield::Bitfield;
@@ -54,3 +55,4 @@ pub use settings::{
 };
 pub use sha1::{sha1, InfoHash, InfoHashError, Sha1};
 pub use speed::SpeedWindow;
+pub use super_seed::{SuperSeeder, SUPER_SEED_STALL_TIMEOUT_MS};
