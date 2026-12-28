@@ -296,6 +296,7 @@ enum LabelModalMode {
 struct LabelModal {
     mode: LabelModalMode,
     input: String,
+    request_focus: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1783,9 +1784,18 @@ impl PeercraftApp {
                 let labels_snapshot = self.settings.labels.clone();
 
                 ui.horizontal(|ui| {
+                    ui.add_space(6.0);
                     ui.label(RichText::new("Labels").strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("+").on_hover_text("Add Label").clicked() {
+                        ui.add_space(5.0);
+                        if ui
+                            .add_sized(
+                                Vec2::new(18.0, 18.0),
+                                egui::Button::new("+").corner_radius(CornerRadius::same(3)),
+                            )
+                            .on_hover_text("Add Label")
+                            .clicked()
+                        {
                             add_label_clicked = true;
                         }
                     });
@@ -1793,11 +1803,14 @@ impl PeercraftApp {
 
                 ui.add_space(2.0);
                 if labels_snapshot.is_empty() {
-                    ui.label(
-                        RichText::new("No labels yet")
-                            .size(theme::small_font_size(ui))
-                            .color(ui.visuals().weak_text_color()),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("No labels yet")
+                                .size(theme::small_font_size(ui))
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    });
                 } else {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for lbl in &labels_snapshot {
@@ -1831,6 +1844,7 @@ impl PeercraftApp {
                     self.label_modal = Some(LabelModal {
                         mode: LabelModalMode::Create,
                         input: String::new(),
+                        request_focus: true,
                     });
                 }
                 if let Some(old_name) = rename_req {
@@ -1839,6 +1853,7 @@ impl PeercraftApp {
                             old_name: old_name.clone(),
                         },
                         input: old_name,
+                        request_focus: true,
                     });
                 }
                 if let Some(del_name) = delete_req {
@@ -2592,7 +2607,11 @@ impl PeercraftApp {
                                                                 .max(ui.clip_rect().right()),
                                                         );
                                                         tail_ctx = Some((
-                                                            ui.painter().with_clip_rect(row_clip),
+                                                            egui::Painter::new(
+                                                                ui.ctx().clone(),
+                                                                ui.layer_id(),
+                                                                row_clip,
+                                                            ),
                                                             ui.spacing().item_spacing,
                                                         ));
                                                     }
@@ -3945,10 +3964,21 @@ impl PeercraftApp {
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Label name:");
-                        ui.add(
+                        let input_resp = ui.add(
                             egui::TextEdit::singleline(&mut modal.input)
                                 .desired_width(f32::INFINITY),
                         );
+                        if modal.request_focus {
+                            input_resp.request_focus();
+                            modal.request_focus = false;
+                        }
+                        if input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            confirmed = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancelled = true;
+                        }
                         ui.end_row();
                     });
                 ui.add_space(10.0);
@@ -5045,12 +5075,8 @@ fn matches_category(t: &TorrentSnapshot, cat: SidebarCategory) -> bool {
         }
         SidebarCategory::Seeding => t.status == TorrentStatus::Seeding,
         SidebarCategory::Completed => t.progress >= 1.0 || t.status == TorrentStatus::Seeding,
-        SidebarCategory::Active => {
-            t.download_rate_bps > 0 || t.upload_rate_bps > 0 || t.connected_peers > 0
-        }
-        SidebarCategory::Inactive => {
-            t.download_rate_bps == 0 && t.upload_rate_bps == 0 && t.connected_peers == 0
-        }
+        SidebarCategory::Active => t.download_rate_bps > 0 || t.upload_rate_bps > 0,
+        SidebarCategory::Inactive => t.download_rate_bps == 0 && t.upload_rate_bps == 0,
     }
 }
 
@@ -5132,8 +5158,8 @@ fn torrent_table_column_spec(col: TorrentColumn, ui_font_size: u8) -> Column {
         TorrentColumn::UpSpeed => Column::initial(78.0 + extra * 5.0)
             .at_least(74.0)
             .clip(true),
-        TorrentColumn::Eta => Column::initial(58.0 + extra * 3.0)
-            .at_least(54.0)
+        TorrentColumn::Eta => Column::initial(74.0 + extra * 4.0)
+            .at_least(64.0)
             .clip(true),
         TorrentColumn::Ratio => Column::initial(56.0 + extra * 3.0)
             .at_least(50.0)
@@ -5475,7 +5501,12 @@ fn render_info_tab(ui: &mut egui::Ui, selected: Option<&TorrentSnapshot>, dark: 
             ui.label(RichText::new("Time Elapsed:").color(label_color));
             ui.label(format_duration(t.elapsed_secs));
             ui.label(RichText::new("Remaining:").color(label_color));
-            ui.label(format_eta(remaining, t.download_rate_bps));
+            let eta_text = format_eta(remaining, t.download_rate_bps);
+            ui.label(if eta_text.is_empty() {
+                "—"
+            } else {
+                &eta_text
+            });
             ui.label(RichText::new("Wasted:").color(label_color));
             ui.label(format_bytes(0));
             ui.end_row();
@@ -5756,7 +5787,7 @@ fn render_trackers_tab(
 
                         body.row(tracker_row_h, |mut row| {
                             let row_idx = row.index();
-                            let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
+                            let mut tail_ctx: Option<(egui::Painter, Vec2, f32)> = None;
                             row.set_selected(is_sel);
                             row.col(|ui| {
                                 theme::table_cell_left(ui, &tr.url, is_sel).on_hover_text(&tr.url);
@@ -5810,16 +5841,17 @@ fn render_trackers_tab(
                                     .clip_rect()
                                     .with_max_x(table_clip_right.max(ui.clip_rect().right()));
                                 tail_ctx = Some((
-                                    ui.painter().with_clip_rect(row_clip),
+                                    egui::Painter::new(ui.ctx().clone(), ui.layer_id(), row_clip),
                                     ui.spacing().item_spacing,
+                                    ui.max_rect().right(),
                                 ));
                             });
 
                             let resp = row.response();
-                            if let Some((tail_painter, item_spacing)) = tail_ctx {
+                            if let Some((tail_painter, item_spacing, last_col_right)) = tail_ctx {
                                 paint_row_tail_extension(
                                     &tail_painter,
-                                    resp.rect,
+                                    resp.rect.with_max_x(last_col_right),
                                     item_spacing,
                                     table_clip_right,
                                     table_row_tail_fill(is_sel, resp.hovered(), row_idx, dark),
@@ -5943,14 +5975,16 @@ fn render_peers_tab(
                 (PeerSortColumn::UpSpeed, "Up Speed", true),
             ];
             TableBuilder::new(ui)
+                .id_salt("peers_table_v2")
+                .auto_shrink([false, false])
                 .striped(true)
                 .resizable(true)
                 .vscroll(false)
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .sense(Sense::click())
-                .column(Column::initial(155.0).at_least(105.0).clip(true))
+                .column(Column::initial(175.0).at_least(130.0).clip(true))
                 .column(Column::initial(64.0).at_least(52.0).clip(true))
-                .column(Column::initial(155.0).at_least(100.0).clip(true))
+                .column(Column::remainder().at_least(160.0).clip(true))
                 .column(Column::initial(52.0).at_least(44.0).clip(true))
                 .column(Column::initial(64.0).at_least(50.0).clip(true))
                 .column(Column::initial(104.0).at_least(86.0).clip(true))
@@ -5989,7 +6023,7 @@ fn render_peers_tab(
                         let is_sel = selected_peer_addr.as_deref() == Some(p.addr.as_str());
                         body.row(peer_row_h, |mut row| {
                             let row_idx = row.index();
-                            let mut tail_ctx: Option<(egui::Painter, Vec2)> = None;
+                            let mut tail_ctx: Option<(egui::Painter, Vec2, f32)> = None;
                             row.set_selected(is_sel);
                             row.col(|ui| {
                                 theme::table_cell_left(ui, &p.addr, is_sel);
@@ -6046,16 +6080,17 @@ fn render_peers_tab(
                                     .clip_rect()
                                     .with_max_x(table_clip_right.max(ui.clip_rect().right()));
                                 tail_ctx = Some((
-                                    ui.painter().with_clip_rect(row_clip),
+                                    egui::Painter::new(ui.ctx().clone(), ui.layer_id(), row_clip),
                                     ui.spacing().item_spacing,
+                                    ui.max_rect().right(),
                                 ));
                             });
 
                             let resp = row.response();
-                            if let Some((tail_painter, item_spacing)) = tail_ctx {
+                            if let Some((tail_painter, item_spacing, last_col_right)) = tail_ctx {
                                 paint_row_tail_extension(
                                     &tail_painter,
-                                    resp.rect,
+                                    resp.rect.with_max_x(last_col_right),
                                     item_spacing,
                                     table_clip_right,
                                     table_row_tail_fill(is_sel, resp.hovered(), row_idx, dark),
@@ -6779,7 +6814,7 @@ fn paint_header_cell_bottom_border(
     let clip = ui
         .clip_rect()
         .with_max_x(table_clip_right.max(ui.clip_rect().right()));
-    ui.painter().with_clip_rect(clip).hline(
+    egui::Painter::new(ui.ctx().clone(), ui.layer_id(), clip).hline(
         extended.x_range(),
         extended.bottom(),
         Stroke::new(1.0_f32, theme::table_divider_color(dark)),
@@ -7179,8 +7214,8 @@ mod tests {
         snap.trackers.clear();
         let (cs2, ss2) = torrent_seed_counts(&snap);
         let (cp2, sp2) = torrent_peer_counts(&snap);
-        assert_eq!(format_swarm_count(cs2, ss2), "6");
-        assert_eq!(format_swarm_count(cp2, sp2), "0");
+        assert_eq!(format_swarm_count(cs2, ss2), "6 (0)");
+        assert_eq!(format_swarm_count(cp2, sp2), "0 (0)");
     }
 
     #[test]

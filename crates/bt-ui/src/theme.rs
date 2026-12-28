@@ -965,10 +965,13 @@ pub fn paint_header_column_divider(ui: &Ui, cell_rect: Rect, resizable: bool, da
     } else {
         table_divider_color(dark)
     };
+    if divider_x < ui.clip_rect().left() || cell_rect.right() > ui.clip_rect().right() + 1.0 {
+        return;
+    }
     let clip = ui
         .clip_rect()
         .with_max_x(ui.clip_rect().right().max(divider_x + 1.0));
-    ui.painter().with_clip_rect(clip).vline(
+    egui::Painter::new(ui.ctx().clone(), ui.layer_id(), clip).vline(
         divider_x,
         (cell_rect.min.y + 3.0)..=(cell_rect.max.y - 3.0),
         Stroke::new(1.0_f32, color),

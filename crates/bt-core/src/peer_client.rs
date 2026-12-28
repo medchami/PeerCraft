@@ -104,6 +104,8 @@ fn azureus_client_name(code: [u8; 2]) -> Option<&'static str> {
         b"AG" => Some("Ares"),
         b"A~" => Some("Ares"),
         b"FL" => Some("Flud"),
+        b"GT" => Some("go.torrent"),
+        b"TX" => Some("Tixati"),
         b"XL" => Some("Xunlei"),
         b"SD" => Some("Thunder"),
         b"QD" => Some("QQDownload"),
@@ -156,6 +158,10 @@ mod tests {
             "Transmission 4.0.5"
         );
         assert_eq!(decode_peer_id(b"-PC0001-123456789012"), "PeerCraft 0.0.0.1");
+        assert_eq!(
+            decode_peer_id(b"-GT0003-123456789012"),
+            "go.torrent 0.0.0.3"
+        );
         assert_eq!(decode_peer_id(&[0xFF; 20]), "Unknown");
     }
 }
