@@ -58,10 +58,11 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
-/// Estimates remaining download time, or returns `∞` when speed is zero.
+/// Estimates remaining download time, returning an empty string when complete
+/// (`remaining_bytes == 0`) or `∞` when speed is zero.
 pub fn format_eta(remaining_bytes: u64, download_rate_bps: u64) -> String {
     if remaining_bytes == 0 {
-        return "0s".to_owned();
+        return String::new();
     }
     match remaining_bytes.checked_div(download_rate_bps) {
         Some(secs) => format_duration(secs),
@@ -94,14 +95,9 @@ pub fn format_torrent_ratio(uploaded: u64, downloaded: u64, total_bytes: u64) ->
     format_ratio(uploaded, denom)
 }
 
-/// Formats a swarm count column (`Seeds` or `Peers`) as `connected (swarm)` when
-/// a non-zero swarm total is known, falling back to `connected` when `swarm == 0`.
+/// Formats a swarm count column (`Seeds` or `Peers`) consistently as `connected (swarm)`.
 pub fn format_swarm_count(connected: usize, swarm: usize) -> String {
-    if swarm > 0 {
-        format!("{connected} ({swarm})")
-    } else {
-        connected.to_string()
-    }
+    format!("{connected} ({swarm})")
 }
 
 /// Formats an optional Unix timestamp (UTC seconds) as `YYYY-MM-DD HH:MM`, or `"—"` when unset.
@@ -144,6 +140,8 @@ mod tests {
         assert_eq!(format_speed_or_empty(2 * 1024 * 1024), "2.0 MB/s");
         assert_eq!(format_duration(47), "47s");
         assert_eq!(format_duration(2283), "38m 3s");
+        assert_eq!(format_eta(0, 1000), "");
+        assert_eq!(format_eta(0, 0), "");
         assert_eq!(format_eta(1000, 0), "∞");
         assert_eq!(format_ratio(500, 1000), "0.500");
         assert_eq!(format_ratio(0, 0), "0.000");
@@ -154,8 +152,8 @@ mod tests {
         assert_eq!(format_torrent_ratio(0, 0, 1000), "0.000");
         assert_eq!(format_swarm_count(6, 10), "6 (10)");
         assert_eq!(format_swarm_count(0, 112), "0 (112)");
-        assert_eq!(format_swarm_count(4, 0), "4");
-        assert_eq!(format_swarm_count(0, 0), "0");
+        assert_eq!(format_swarm_count(4, 0), "4 (0)");
+        assert_eq!(format_swarm_count(0, 0), "0 (0)");
         assert_eq!(format_timestamp_opt(None), "—");
         assert_eq!(format_timestamp_opt(Some(0)), "1970-01-01 00:00");
         // 2024-02-29 12:34:00 UTC (leap day)

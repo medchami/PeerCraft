@@ -7,3 +7,6 @@ description = "Disk I/O, piece/file offset mapping, and SHA-1 piece verification
 
 [dependencies]
 bt-core = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

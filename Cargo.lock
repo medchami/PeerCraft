@@ -585,6 +585,7 @@ name = "bt-storage"
 version = "0.3.4"
 dependencies = [
  "bt-core",
+ "libc",
 ]
 
 [[package]]
