@@ -2652,7 +2652,7 @@ impl TorrentEngine {
                             uploaded_bytes: saved.uploaded_bytes,
                             custom_trackers: saved.custom_trackers,
                             file_priorities: saved.file_priorities,
-                            enable_dht: saved.enable_dht,
+                            properties: saved.properties,
                         });
                         add_torrent_bytes_with_desired(
                             &bytes,
@@ -2675,7 +2675,7 @@ impl TorrentEngine {
                         handle_add_magnet(
                             &uri,
                             opts,
-                            saved.enable_dht,
+                            saved.properties,
                             &saved.custom_trackers,
                             peer_id,
                             effective_port,
@@ -2998,12 +2998,15 @@ impl TorrentEngine {
                                     download_dir,
                                     ..AddTorrentOptions::default()
                                 };
-                                let initial_enable_dht =
-                                    lock_settings(&settings_coord).enable_dht_new_torrents;
+                                let initial_props = TorrentProperties {
+                                    enable_dht: lock_settings(&settings_coord)
+                                        .enable_dht_new_torrents,
+                                    ..TorrentProperties::default()
+                                };
                                 handle_add_magnet(
                                     &uri,
                                     opts,
-                                    initial_enable_dht,
+                                    initial_props,
                                     &[],
                                     peer_id,
                                     effective_port,
@@ -3020,12 +3023,15 @@ impl TorrentEngine {
                                 should_eval_queue = true;
                             }
                             EngineCommand::AddMagnetConfigured { uri, options } => {
-                                let initial_enable_dht =
-                                    lock_settings(&settings_coord).enable_dht_new_torrents;
+                                let initial_props = TorrentProperties {
+                                    enable_dht: lock_settings(&settings_coord)
+                                        .enable_dht_new_torrents,
+                                    ..TorrentProperties::default()
+                                };
                                 handle_add_magnet(
                                     &uri,
                                     options,
-                                    initial_enable_dht,
+                                    initial_props,
                                     &[],
                                     peer_id,
                                     effective_port,
@@ -5305,9 +5311,12 @@ impl TorrentEngine {
                                     entry.selected_files =
                                         file_prios.iter().map(|p| p.is_wanted()).collect();
                                     let canonical_dir = canonicalize_dir(&entry.download_dir);
-                                    let enable_dht =
-                                        !meta.info.private && entry.snapshot.properties.enable_dht;
-                                    let shared = build_shared_state(
+                                    let mut resolved_props = entry.snapshot.properties.clone();
+                                    resolved_props.tracker_tiers = meta.tracker_tiers();
+                                    if meta.info.private {
+                                        resolved_props.enable_dht = false;
+                                    }
+                                    let shared = build_shared_state_with_properties(
                                         meta.clone(),
                                         &canonical_dir,
                                         entry.snapshot.priority,
@@ -5315,7 +5324,7 @@ impl TorrentEngine {
                                         TorrentStatus::Downloading,
                                         TorrentStatus::Downloading,
                                         &file_prios,
-                                        enable_dht,
+                                        resolved_props.clone(),
                                         res_coord.clone(),
                                     );
                                     lock_registry(&reg_coord).insert(info_hash, Arc::clone(&shared));
@@ -5331,11 +5340,7 @@ impl TorrentEngine {
                                     entry.snapshot.completed_pieces = 0;
                                     entry.snapshot.files = build_file_snapshots(&meta, &file_prios);
                                     entry.snapshot.trackers = build_initial_trackers(&meta);
-                                    entry.snapshot.properties = TorrentProperties {
-                                        tracker_tiers: meta.tracker_tiers(),
-                                        enable_dht,
-                                        ..TorrentProperties::default()
-                                    };
+                                    entry.snapshot.properties = resolved_props;
                                     entry.snapshot.save_dir = canonical_dir.clone();
                                     entry.snapshot.save_path = canonical_dir.join(&meta.info.name);
                                     entry.snapshot.status = TorrentStatus::Downloading;
@@ -5866,39 +5871,50 @@ fn prepare_persist_job(
             } else {
                 m.snapshot.status
             };
-            let (verified_bitfield, store_for_fp, preserved_fps, downloaded_bytes, enable_dht) =
+            let (verified_bitfield, store_for_fp, preserved_fps, downloaded_bytes, properties) =
                 if let Some(ref preserved) = m.preserved_fast_resume {
-                    let dht_flag = m
+                    let mut props = m
                         .shared
                         .as_ref()
                         .map(|shared| {
                             let st = lock_state(shared);
-                            st.properties.enable_dht && !st.meta.info.private
+                            let mut p = st.properties.clone();
+                            if st.meta.info.private {
+                                p.enable_dht = false;
+                            }
+                            p
                         })
-                        .unwrap_or(m.snapshot.properties.enable_dht);
+                        .unwrap_or_else(|| m.snapshot.properties.clone());
+                    props.tracker_tiers.clear();
                     (
                         Some(preserved.bitfield_bytes.clone()),
                         None,
                         preserved.fingerprints.clone(),
                         preserved.downloaded_bytes,
-                        dht_flag,
+                        props,
                     )
                 } else if let Some(ref shared) = m.shared {
                     let st = lock_state(shared);
-                    let dht_flag = st.properties.enable_dht && !st.meta.info.private;
+                    let mut props = st.properties.clone();
+                    if st.meta.info.private {
+                        props.enable_dht = false;
+                    }
+                    props.tracker_tiers.clear();
                     if st.checked_on_disk {
                         (
                             Some(st.our_bitfield.as_bytes().to_vec()),
                             Some(st.store.clone()),
                             Vec::new(),
                             st.downloaded_bytes,
-                            dht_flag,
+                            props,
                         )
                     } else {
-                        (None, None, Vec::new(), 0, dht_flag)
+                        (None, None, Vec::new(), 0, props)
                     }
                 } else {
-                    (None, None, Vec::new(), 0, m.snapshot.properties.enable_dht)
+                    let mut props = m.snapshot.properties.clone();
+                    props.tracker_tiers.clear();
+                    (None, None, Vec::new(), 0, props)
                 };
             if let Some(store) = store_for_fp {
                 fingerprint_stores.push((idx, store));
@@ -5927,7 +5943,7 @@ fn prepare_persist_job(
                 custom_trackers,
                 sequential_download: m.snapshot.sequential_download,
                 queue_position: m.snapshot.queue_position,
-                enable_dht,
+                properties,
                 added_at: m.snapshot.added_at,
                 completed_at: m.snapshot.completed_at,
             }
@@ -6071,6 +6087,7 @@ fn remove_torrent_data_on_disk(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_shared_state(
     meta: Metainfo,
@@ -6083,15 +6100,44 @@ fn build_shared_state(
     enable_dht: bool,
     res: EngineResources,
 ) -> Arc<Mutex<SharedDownloadState>> {
+    build_shared_state_with_properties(
+        meta,
+        download_dir,
+        priority,
+        sequential_download,
+        status,
+        desired_status,
+        file_priorities,
+        TorrentProperties {
+            enable_dht,
+            ..TorrentProperties::default()
+        },
+        res,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shared_state_with_properties(
+    meta: Metainfo,
+    download_dir: &Path,
+    priority: TorrentPriority,
+    sequential_download: bool,
+    status: TorrentStatus,
+    desired_status: TorrentStatus,
+    file_priorities: &[FilePriority],
+    mut properties: TorrentProperties,
+    res: EngineResources,
+) -> Arc<Mutex<SharedDownloadState>> {
     let num_pieces = meta.num_pieces();
     let initial_trackers = build_initial_trackers(&meta);
     let piece_priorities = compute_piece_priorities(&meta.info, file_priorities);
     let wanted_pieces = wanted_bitfield_from_priorities(&piece_priorities);
-    let properties = TorrentProperties {
-        tracker_tiers: meta.tracker_tiers(),
-        enable_dht: enable_dht && !meta.info.private,
-        ..TorrentProperties::default()
-    };
+    properties.tracker_tiers = meta.tracker_tiers();
+    if meta.info.private {
+        properties.enable_dht = false;
+    }
+    let down_limit_bps = properties.max_download_kbps.saturating_mul(1024);
+    let up_limit_bps = properties.max_upload_kbps.saturating_mul(1024);
     let (have_tx, _) = broadcast::channel(256);
     let (block_event_tx, _) = broadcast::channel(512);
     let (peer_feed_tx, _) = broadcast::channel(256);
@@ -6171,8 +6217,8 @@ fn build_shared_state(
         global_up_limiter: res.up_limiter,
         local_limit_tx: res.local_limit_tx,
         transport_mode_tx: res.transport_mode_tx,
-        torrent_down_limiter: TokenBucketLimiter::new(0),
-        torrent_up_limiter: TokenBucketLimiter::new(0),
+        torrent_down_limiter: TokenBucketLimiter::new(down_limit_bps),
+        torrent_up_limiter: TokenBucketLimiter::new(up_limit_bps),
         traffic: res.traffic,
         lsd_announce_tx: res.lsd_announce_tx,
         utp_mux: res.utp_mux,
@@ -6398,7 +6444,7 @@ fn handle_add_torrent_file(
 fn handle_add_magnet(
     uri: &str,
     options: AddTorrentOptions,
-    initial_enable_dht: bool,
+    mut initial_properties: TorrentProperties,
     extra_trackers: &[String],
     peer_id: PeerId,
     listen_port: u16,
@@ -6442,6 +6488,9 @@ fn handle_add_magnet(
             } else {
                 TorrentStatus::Paused
             };
+            initial_properties.tracker_tiers =
+                magnet_trackers.iter().map(|u| vec![u.clone()]).collect();
+            let initial_enable_dht = initial_properties.enable_dht;
             let snapshot = TorrentSnapshot {
                 info_hash,
                 name: magnet.display_name.unwrap_or_else(|| info_hash.to_hex()),
@@ -6467,11 +6516,7 @@ fn handle_add_magnet(
                 trackers,
                 peers: Vec::new(),
                 files: Vec::new(),
-                properties: TorrentProperties {
-                    tracker_tiers: magnet_trackers.iter().map(|u| vec![u.clone()]).collect(),
-                    enable_dht: initial_enable_dht,
-                    ..TorrentProperties::default()
-                },
+                properties: initial_properties,
                 sequential_download: options.sequential_download,
                 queue_position,
                 added_at: Some(now_unix_secs()),
@@ -6560,7 +6605,7 @@ struct FastResumeData {
     uploaded_bytes: u64,
     custom_trackers: Vec<String>,
     file_priorities: Vec<FilePriority>,
-    enable_dht: bool,
+    properties: TorrentProperties,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6651,19 +6696,20 @@ fn add_torrent_bytes_with_desired(
             let selected_files: Vec<bool> = file_priorities.iter().map(|p| p.is_wanted()).collect();
             let files = build_file_snapshots(&meta, &file_priorities);
             let trackers = build_initial_trackers(&meta);
-            let initial_enable_dht = !meta.info.private
-                && fast_resume.as_ref().map_or_else(
-                    || lock_settings(settings).enable_dht_new_torrents,
-                    |fr| fr.enable_dht,
-                );
-            let properties = TorrentProperties {
-                tracker_tiers: meta.tracker_tiers(),
-                enable_dht: initial_enable_dht,
-                ..TorrentProperties::default()
-            };
+            let mut properties = fast_resume.as_ref().map_or_else(
+                || TorrentProperties {
+                    enable_dht: lock_settings(settings).enable_dht_new_torrents,
+                    ..TorrentProperties::default()
+                },
+                |fr| fr.properties.clone(),
+            );
+            properties.tracker_tiers = meta.tracker_tiers();
+            if meta.info.private {
+                properties.enable_dht = false;
+            }
             let canonical_dir = canonicalize_dir(&options.download_dir);
 
-            let shared = build_shared_state(
+            let shared = build_shared_state_with_properties(
                 meta.clone(),
                 &canonical_dir,
                 options.priority,
@@ -6671,7 +6717,7 @@ fn add_torrent_bytes_with_desired(
                 TorrentStatus::Checking,
                 desired_after_check,
                 &file_priorities,
-                initial_enable_dht,
+                properties.clone(),
                 res.clone(),
             );
 
@@ -19384,7 +19430,10 @@ mod tests {
                 custom_trackers: Vec::new(),
                 sequential_download: false,
                 queue_position: 1,
-                enable_dht: false,
+                properties: TorrentProperties {
+                    enable_dht: false,
+                    ..TorrentProperties::default()
+                },
                 added_at: None,
                 completed_at: None,
             }],
@@ -19626,6 +19675,114 @@ mod tests {
         assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
         tracker_task.abort();
         peer_task.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn per_torrent_properties_persist_across_engine_restart() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-props-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let download_dir = tmp_dir.join("downloads");
+        fs::create_dir_all(&download_dir).unwrap();
+        let session_path = tmp_dir.join("session.bencode");
+
+        let payload = vec![0x42u8; 16 * 1024];
+        let torrent_bytes = build_test_torrent(
+            "http://127.0.0.1:9/announce",
+            "props_test.bin",
+            &payload,
+            16 * 1024,
+        );
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+
+        let custom_props = TorrentProperties {
+            tracker_tiers: vec![vec!["http://127.0.0.1:9/announce".to_owned()]],
+            max_upload_kbps: 128,
+            max_download_kbps: 512,
+            upload_slots: 7,
+            override_seeding_goal: true,
+            min_ratio_pct: 250,
+            min_seeding_mins: 45,
+            min_available_seeds: 4,
+            initial_seeding: true,
+            enable_dht: false,
+            enable_pex: false,
+            enable_lpd: false,
+        };
+
+        // Phase 1: Add torrent, update per-torrent properties, and shut down cleanly.
+        {
+            let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+            let mut snap_rx = engine.snapshots();
+            engine
+                .send(EngineCommand::AddTorrentBytes {
+                    bytes: torrent_bytes,
+                    download_dir: download_dir.clone(),
+                })
+                .await
+                .unwrap();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if snap.torrents.iter().any(|t| t.info_hash == info_hash) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("torrent must appear in snapshot");
+
+            engine
+                .send(EngineCommand::UpdateTorrentProperties {
+                    info_hash,
+                    properties: Box::new(custom_props.clone()),
+                })
+                .await
+                .unwrap();
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                        if t.properties.max_download_kbps == 512 && !t.properties.enable_pex {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("updated properties must reflect in snapshot");
+
+            assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        }
+
+        // Phase 2: Restart engine from session.bencode -> all properties must be restored.
+        {
+            let engine = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
+            let mut snap_rx = engine.snapshots();
+            let restored = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = snap_rx.borrow_and_update().clone();
+                    if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                        break t.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("torrent must reload from session");
+
+            assert_eq!(restored.properties, custom_props);
+            assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        }
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

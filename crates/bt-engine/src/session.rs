@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_core::{
     bencode, utc_day_index, BencodeValue, EngineSettings, FilePriority, TorrentPriority,
-    TorrentStatus, TransferHistory, TransportMode,
+    TorrentProperties, TorrentStatus, TransferHistory, TransportMode,
 };
 
 fn now_unix_secs() -> u64 {
@@ -63,8 +63,9 @@ pub struct SavedTorrent {
     pub sequential_download: bool,
     /// Deterministic 1-based queue position across torrents.
     pub queue_position: usize,
-    /// Per-torrent BEP 5 DHT enabled flag (defaults to `true` on legacy sessions).
-    pub enable_dht: bool,
+    /// Per-torrent properties (speed caps, upload slots, seeding goals, DHT/PEX/LPD flags).
+    /// `tracker_tiers` is stored separately via `custom_trackers`.
+    pub properties: TorrentProperties,
     /// Unix timestamp (UTC seconds) when the torrent was added (`None` for legacy sessions).
     pub added_at: Option<u64>,
     /// Unix timestamp (UTC seconds) when the torrent reached 100% completion (`None` if unfinished or legacy).
@@ -339,8 +340,62 @@ fn encode_torrents(entries: &[SavedTorrent]) -> Vec<BencodeValue> {
             }
             d.insert(
                 b"enable_dht".to_vec(),
-                BencodeValue::Int(i64::from(entry.enable_dht)),
+                BencodeValue::Int(i64::from(entry.properties.enable_dht)),
             );
+            d.insert(
+                b"enable_pex".to_vec(),
+                BencodeValue::Int(i64::from(entry.properties.enable_pex)),
+            );
+            d.insert(
+                b"enable_lpd".to_vec(),
+                BencodeValue::Int(i64::from(entry.properties.enable_lpd)),
+            );
+            if entry.properties.max_download_kbps > 0 {
+                d.insert(
+                    b"max_download_kbps".to_vec(),
+                    BencodeValue::Int(
+                        entry.properties.max_download_kbps.min(i64::MAX as u64) as i64
+                    ),
+                );
+            }
+            if entry.properties.max_upload_kbps > 0 {
+                d.insert(
+                    b"max_upload_kbps".to_vec(),
+                    BencodeValue::Int(entry.properties.max_upload_kbps.min(i64::MAX as u64) as i64),
+                );
+            }
+            if entry.properties.upload_slots > 0 {
+                d.insert(
+                    b"upload_slots".to_vec(),
+                    BencodeValue::Int(entry.properties.upload_slots as i64),
+                );
+            }
+            if entry.properties.override_seeding_goal {
+                d.insert(b"override_seeding_goal".to_vec(), BencodeValue::Int(1));
+            }
+            if entry.properties.min_ratio_pct != TorrentProperties::default().min_ratio_pct
+                || entry.properties.override_seeding_goal
+            {
+                d.insert(
+                    b"min_ratio_pct".to_vec(),
+                    BencodeValue::Int(i64::from(entry.properties.min_ratio_pct)),
+                );
+            }
+            if entry.properties.min_seeding_mins > 0 {
+                d.insert(
+                    b"min_seeding_mins".to_vec(),
+                    BencodeValue::Int(i64::from(entry.properties.min_seeding_mins)),
+                );
+            }
+            if entry.properties.min_available_seeds > 0 {
+                d.insert(
+                    b"min_available_seeds".to_vec(),
+                    BencodeValue::Int(i64::from(entry.properties.min_available_seeds)),
+                );
+            }
+            if entry.properties.initial_seeding {
+                d.insert(b"initial_seeding".to_vec(), BencodeValue::Int(1));
+            }
             if let Some(ts) = entry.added_at {
                 d.insert(
                     b"added_at".to_vec(),
@@ -616,10 +671,73 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             .and_then(BencodeValue::as_int)
             .map(|v| v.max(0) as usize)
             .unwrap_or(0);
+        let default_props = TorrentProperties::default();
         let enable_dht = d
             .get(b"enable_dht".as_slice())
             .and_then(BencodeValue::as_int)
             .is_none_or(|v| v != 0);
+        let enable_pex = d
+            .get(b"enable_pex".as_slice())
+            .and_then(BencodeValue::as_int)
+            .is_none_or(|v| v != 0);
+        let enable_lpd = d
+            .get(b"enable_lpd".as_slice())
+            .and_then(BencodeValue::as_int)
+            .is_none_or(|v| v != 0);
+        let max_download_kbps = d
+            .get(b"max_download_kbps".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(default_props.max_download_kbps);
+        let max_upload_kbps = d
+            .get(b"max_upload_kbps".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(default_props.max_upload_kbps);
+        let upload_slots = d
+            .get(b"upload_slots".as_slice())
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(default_props.upload_slots);
+        let override_seeding_goal = d
+            .get(b"override_seeding_goal".as_slice())
+            .and_then(BencodeValue::as_int)
+            .unwrap_or(0)
+            != 0;
+        let min_ratio_pct = d
+            .get(b"min_ratio_pct".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(default_props.min_ratio_pct);
+        let min_seeding_mins = d
+            .get(b"min_seeding_mins".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(default_props.min_seeding_mins);
+        let min_available_seeds = d
+            .get(b"min_available_seeds".as_slice())
+            .and_then(BencodeValue::as_int)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(default_props.min_available_seeds);
+        let initial_seeding = d
+            .get(b"initial_seeding".as_slice())
+            .and_then(BencodeValue::as_int)
+            .unwrap_or(0)
+            != 0;
+        let properties = TorrentProperties {
+            tracker_tiers: Vec::new(),
+            max_upload_kbps,
+            max_download_kbps,
+            upload_slots,
+            override_seeding_goal,
+            min_ratio_pct,
+            min_seeding_mins,
+            min_available_seeds,
+            initial_seeding,
+            enable_dht,
+            enable_pex,
+            enable_lpd,
+        };
         let added_at = d
             .get(b"added_at".as_slice())
             .and_then(BencodeValue::as_int)
@@ -645,7 +763,7 @@ fn decode_torrents(items: &[BencodeValue]) -> Vec<SavedTorrent> {
             custom_trackers,
             sequential_download,
             queue_position,
-            enable_dht,
+            properties,
             added_at,
             completed_at,
         });
@@ -705,7 +823,20 @@ mod tests {
                 custom_trackers: vec!["http://tracker.example.com/announce".to_owned()],
                 sequential_download: true,
                 queue_position: 1,
-                enable_dht: true,
+                properties: TorrentProperties {
+                    tracker_tiers: Vec::new(),
+                    max_upload_kbps: 256,
+                    max_download_kbps: 1024,
+                    upload_slots: 6,
+                    override_seeding_goal: true,
+                    min_ratio_pct: 225,
+                    min_seeding_mins: 90,
+                    min_available_seeds: 3,
+                    initial_seeding: true,
+                    enable_dht: true,
+                    enable_pex: false,
+                    enable_lpd: false,
+                },
                 added_at: Some(1_700_000_123),
                 completed_at: Some(1_700_005_678),
             },
@@ -727,7 +858,10 @@ mod tests {
                 custom_trackers: Vec::new(),
                 sequential_download: false,
                 queue_position: 2,
-                enable_dht: false,
+                properties: TorrentProperties {
+                    enable_dht: false,
+                    ..TorrentProperties::default()
+                },
                 added_at: None,
                 completed_at: None,
             },
@@ -996,7 +1130,10 @@ mod tests {
 
         let loaded = load_session(&path);
         assert_eq!(loaded.len(), 1);
-        assert!(loaded[0].enable_dht);
+        assert_eq!(loaded[0].properties, TorrentProperties::default());
+        assert!(loaded[0].properties.enable_dht);
+        assert!(loaded[0].properties.enable_pex);
+        assert!(loaded[0].properties.enable_lpd);
 
         let _ = fs::remove_file(&path);
     }
