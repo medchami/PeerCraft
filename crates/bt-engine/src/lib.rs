@@ -1137,7 +1137,10 @@ impl SharedDownloadState {
     fn is_stopped_or_paused(&self) -> bool {
         matches!(
             self.status,
-            TorrentStatus::Stopped | TorrentStatus::Paused | TorrentStatus::Queued
+            TorrentStatus::Stopped
+                | TorrentStatus::Paused
+                | TorrentStatus::Queued
+                | TorrentStatus::Error
         )
     }
 
@@ -4648,7 +4651,7 @@ impl TorrentEngine {
                                         }
                                         should_persist = true;
                                     } else if entry.snapshot.status == TorrentStatus::Error
-                                        && entry.shared.is_some()
+                                        && entry.preserved_fast_resume.is_some()
                                     {
                                         let reason = entry
                                             .snapshot
@@ -4673,7 +4676,7 @@ impl TorrentEngine {
                                             | TorrentStatus::Seeding
                                     ) {
                                         if let Some(ref shared) = entry.shared {
-                                            let next_status = {
+                                            let (next_status, already_checked) = {
                                                 let mut st = lock_state(shared);
                                                 st.clear_tracker_backoffs();
                                                 let target = if st.is_wanted_complete() {
@@ -4681,12 +4684,17 @@ impl TorrentEngine {
                                                 } else {
                                                     TorrentStatus::Downloading
                                                 };
-                                                st.status = target;
+                                                let checked = st.checked_on_disk;
+                                                st.status = if checked {
+                                                    target
+                                                } else {
+                                                    TorrentStatus::Checking
+                                                };
                                                 st.desired_status = target;
                                                 if entry.task.is_none() {
                                                     st.begin_new_run();
                                                 }
-                                                target
+                                                (st.status, checked)
                                             };
                                             let was_inactive = matches!(
                                                 entry.snapshot.status,
@@ -4695,12 +4703,17 @@ impl TorrentEngine {
                                                     | TorrentStatus::Queued
                                                     | TorrentStatus::Error
                                             );
-                                            entry.desired_status = next_status;
+                                            entry.desired_status = if next_status == TorrentStatus::Checking {
+                                                TorrentStatus::Downloading
+                                            } else {
+                                                next_status
+                                            };
                                             entry.snapshot.status = next_status;
+                                            entry.snapshot.error_message = None;
                                             if entry.task.is_none() {
                                                 entry.task = Some(spawn_torrent_worker(
                                                     Arc::clone(shared),
-                                                    true,
+                                                    already_checked,
                                                     peer_id,
                                                     effective_port,
                                                     Arc::clone(&banned_coord),
@@ -4782,9 +4795,12 @@ impl TorrentEngine {
                                         .error_message
                                         .clone()
                                         .unwrap_or_else(|| "torrent is in an error state".to_owned());
-                                    let _ = reply.send(Err(format!(
-                                        "{reason}; run Force Recheck or Set Location first"
-                                    )));
+                                    let hint = if entry.preserved_fast_resume.is_some() {
+                                        "run Force Recheck or Set Location first"
+                                    } else {
+                                        "resolve the disk error and Resume first"
+                                    };
+                                    let _ = reply.send(Err(format!("{reason}; {hint}")));
                                     continue;
                                 }
                                 let Some(shared) = entry.shared.clone() else {
@@ -5439,11 +5455,13 @@ impl TorrentEngine {
                                 TorrentStatus::Stopped
                                     | TorrentStatus::Paused
                                     | TorrentStatus::Queued
+                                    | TorrentStatus::Error
                             ) && !matches!(
                                 update.status,
                                 TorrentStatus::Stopped
                                     | TorrentStatus::Paused
                                     | TorrentStatus::Queued
+                                    | TorrentStatus::Error
                             ) {
                                 continue;
                             }
@@ -5460,6 +5478,17 @@ impl TorrentEngine {
                             entry.snapshot.connected_peers = update.connected_peers;
                             entry.snapshot.seeds = update.seeds;
                             entry.snapshot.status = update.status;
+                            if update.status == TorrentStatus::Error {
+                                entry.desired_status = TorrentStatus::Error;
+                                if let Some(msg) = update.error_message {
+                                    entry.snapshot.error_message = Some(msg);
+                                }
+                                if let Some(task) = entry.task.take() {
+                                    task.abort();
+                                }
+                            } else if update.error_message.is_some() {
+                                entry.snapshot.error_message = update.error_message;
+                            }
                             entry.snapshot.completed_pieces = update.pieces.count_ones();
                             entry.snapshot.pieces = update.pieces;
                             entry.snapshot.elapsed_secs = update.elapsed_secs;
@@ -5474,6 +5503,12 @@ impl TorrentEngine {
                                     && entry.snapshot.num_pieces > 0);
                             if entry.snapshot.completed_at.is_none() && finished_now {
                                 entry.snapshot.completed_at = Some(now_unix_secs());
+                            }
+                            if status_changed && update.status == TorrentStatus::Error {
+                                let _ = event_tx_bg.send(EngineEvent::StatusChanged {
+                                    info_hash: update.info_hash,
+                                    status: TorrentStatus::Error,
+                                });
                             }
                             publish_snapshot(&torrents, &snapshot_tx);
                             if status_changed {
@@ -6742,9 +6777,41 @@ fn add_torrent_bytes_with_desired(
                 }
             }
 
-            let skip_check =
-                options.skip_hash_check || fast_resumed || missing_files_error.is_some();
-            let initial_status = if missing_files_error.is_some() {
+            // Optional pre-add free-space check for newly added torrents (skip on session
+            // restore where fast_resume is provided, and account for bytes already on disk).
+            let mut initial_error = missing_files_error;
+            if initial_error.is_none() && !fast_resumed && options.start_torrent {
+                let needed_bytes = lock_state(&shared).store.missing_wanted_bytes_on_disk();
+                if needed_bytes > 0 {
+                    if let Ok(avail_bytes) = bt_storage::available_disk_space(&canonical_dir) {
+                        if avail_bytes < needed_bytes {
+                            let err_msg = format!(
+                                "Disk full: {} required, {} available",
+                                format_bytes_human(needed_bytes),
+                                format_bytes_human(avail_bytes)
+                            );
+                            {
+                                let mut st = lock_state(&shared);
+                                st.status = TorrentStatus::Error;
+                                st.desired_status = TorrentStatus::Error;
+                            }
+                            log_event(
+                                event_tx,
+                                info_hash,
+                                format!("[error] {err_msg}; torrent paused in Error state"),
+                            );
+                            let _ = event_tx.send(EngineEvent::Error {
+                                info_hash: Some(info_hash),
+                                message: err_msg.clone(),
+                            });
+                            initial_error = Some(err_msg);
+                        }
+                    }
+                }
+            }
+
+            let skip_check = options.skip_hash_check || fast_resumed || initial_error.is_some();
+            let initial_status = if initial_error.is_some() {
                 TorrentStatus::Error
             } else if fast_resumed {
                 lock_state(&shared).status
@@ -6801,7 +6868,7 @@ fn add_torrent_bytes_with_desired(
                 completed_at: initial_completed_at,
                 streaming_file_index: None,
                 stream_url: None,
-                error_message: missing_files_error,
+                error_message: initial_error,
             };
             // Always run worker if checking is needed (even when desired_after_check is Paused/Stopped)
             // so on-disk verified percentage is calculated smoothly before resting in Paused/Stopped.
@@ -6947,6 +7014,25 @@ fn build_initial_trackers(meta: &Metainfo) -> Vec<TrackerSnapshot> {
     trackers_from_tiers(&meta.tracker_tiers())
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TIB {
+        format!("{:.2} TiB", b / TIB)
+    } else if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 struct InternalUpdate {
     info_hash: InfoHash,
     run_generation: u64,
@@ -6963,6 +7049,7 @@ struct InternalUpdate {
     elapsed_secs: u64,
     trackers: Vec<TrackerSnapshot>,
     peers: Vec<PeerSnapshot>,
+    error_message: Option<String>,
 }
 
 fn build_internal_update_guarded(
@@ -6980,7 +7067,10 @@ fn build_internal_update_guarded(
     let effective_status = if st.is_stopped_or_paused()
         && !matches!(
             status,
-            TorrentStatus::Stopped | TorrentStatus::Paused | TorrentStatus::Queued
+            TorrentStatus::Stopped
+                | TorrentStatus::Paused
+                | TorrentStatus::Queued
+                | TorrentStatus::Error
         ) {
         if expected_gen.is_some() {
             return None;
@@ -7000,6 +7090,7 @@ fn build_internal_update_guarded(
             | TorrentStatus::Paused
             | TorrentStatus::Stopped
             | TorrentStatus::Queued
+            | TorrentStatus::Error
     ) {
         st.down_speed.reset();
         0
@@ -7008,7 +7099,10 @@ fn build_internal_update_guarded(
     };
     let upload_rate_bps = if matches!(
         effective_status,
-        TorrentStatus::Paused | TorrentStatus::Stopped | TorrentStatus::Queued
+        TorrentStatus::Paused
+            | TorrentStatus::Stopped
+            | TorrentStatus::Queued
+            | TorrentStatus::Error
     ) {
         st.up_speed.reset();
         0
@@ -7018,7 +7112,10 @@ fn build_internal_update_guarded(
 
     let mut peers: Vec<PeerSnapshot> = if matches!(
         effective_status,
-        TorrentStatus::Paused | TorrentStatus::Stopped | TorrentStatus::Queued
+        TorrentStatus::Paused
+            | TorrentStatus::Stopped
+            | TorrentStatus::Queued
+            | TorrentStatus::Error
     ) {
         Vec::new()
     } else {
@@ -7041,7 +7138,53 @@ fn build_internal_update_guarded(
         elapsed_secs,
         trackers: st.trackers.clone(),
         peers,
+        error_message: None,
     })
+}
+
+/// Transitions a torrent cleanly into `TorrentStatus::Error` after a fatal disk write error,
+/// cancelling the current run so all peer tasks exit instead of looping on failed piece writes.
+/// Returns `true` if this call performed the transition (the first error for `expected_gen`).
+async fn emit_fatal_disk_error_for_gen(
+    shared: &Arc<Mutex<SharedDownloadState>>,
+    info_hash: InfoHash,
+    expected_gen: u64,
+    error_message: String,
+    internal_tx: &mpsc::Sender<InternalUpdate>,
+) -> bool {
+    let upd = {
+        let mut st = lock_state(shared);
+        if st.run_generation != expected_gen || st.is_stopped_or_paused() {
+            return false;
+        }
+        st.status = TorrentStatus::Error;
+        st.desired_status = TorrentStatus::Error;
+        st.down_speed.reset();
+        st.up_speed.reset();
+        st.peers.clear();
+        st.outbound_peers.clear();
+        st.cancel_current_run();
+        InternalUpdate {
+            info_hash,
+            run_generation: st.run_generation,
+            downloaded_bytes: st.downloaded_bytes,
+            uploaded_bytes: st.uploaded_bytes,
+            remaining_bytes: st.wanted_remaining_bytes(),
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            connected_peers: 0,
+            seeds: st.seeds,
+            status: TorrentStatus::Error,
+            progress: st.wanted_progress(),
+            pieces: st.our_bitfield.clone(),
+            elapsed_secs: st.started_at.elapsed().as_secs(),
+            trackers: st.trackers.clone(),
+            peers: Vec::new(),
+            error_message: Some(error_message),
+        }
+    };
+    let _ = timeout(Duration::from_secs(2), internal_tx.send(upd)).await;
+    true
 }
 
 fn emit_state_update(
@@ -9136,6 +9279,7 @@ fn spawn_torrent_worker(
                         elapsed_secs: started_at.elapsed().as_secs(),
                         trackers: trackers_snap.clone(),
                         peers: Vec::new(),
+                        error_message: None,
                     });
                 })
             })
@@ -11580,6 +11724,31 @@ async fn run_peer_session(
                                 }
                                 BlockAcceptOutcome::PieceFailed { err, contributors } => {
                                     completed_by_us = true;
+                                    if let Some(disk_err_msg) = err.format_disk_write_error() {
+                                        if emit_fatal_disk_error_for_gen(
+                                            &shared,
+                                            info_hash,
+                                            run_gen,
+                                            disk_err_msg.clone(),
+                                            &internal_tx,
+                                        )
+                                        .await
+                                        {
+                                            log_event(
+                                                &event_tx,
+                                                info_hash,
+                                                format!(
+                                                    "[error] {disk_err_msg}; torrent paused in Error state"
+                                                ),
+                                            );
+                                            let _ = event_tx.send(EngineEvent::Error {
+                                                info_hash: Some(info_hash),
+                                                message: disk_err_msg,
+                                            });
+                                        }
+                                        should_disconnect = true;
+                                        break;
+                                    }
                                     let is_hash_mismatch = matches!(
                                         err,
                                         bt_storage::StorageError::HashMismatch { .. }
@@ -19272,6 +19441,192 @@ mod tests {
         assert_eq!(persisted.torrents.len(), 1);
         assert_eq!(persisted.torrents[0].uploaded_bytes, 98_304);
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn disk_write_error_transitions_to_error_and_resumes_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peercraft-disk-write-error-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let payload = vec![0x5Au8; 16 * 1024];
+        let file_name = "write_err_target.bin";
+        // Create a directory where the target file should be written so `OpenOptions::open`
+        // fails with a deterministic OS I/O error (`EISDIR`) on piece write.
+        let blocking_dir = tmp_dir.join(file_name);
+        fs::create_dir_all(&blocking_dir).unwrap();
+
+        // Spawn a minimal mock seeder peer serving the single 16 KiB piece.
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+
+        // Spawn a minimal HTTP tracker returning `peer_addr` in compact IPv4 format.
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_addr = tracker_listener.local_addr().unwrap();
+        let announce_url = format!("http://{tracker_addr}/announce");
+        let torrent_bytes = build_test_torrent(&announce_url, file_name, &payload, 16 * 1024);
+        let meta = Metainfo::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+
+        let tracker_task = tokio::spawn(async move {
+            let mut compact = Vec::with_capacity(6);
+            if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
+                compact.extend_from_slice(&v4.octets());
+                compact.extend_from_slice(&peer_addr.port().to_be_bytes());
+            }
+            let mut dict = BTreeMap::new();
+            dict.insert(b"interval".to_vec(), BencodeValue::Int(1));
+            dict.insert(b"peers".to_vec(), BencodeValue::Bytes(compact));
+            let body = BencodeValue::Dict(dict).encode();
+            let resp = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes(),
+                body,
+            ]
+            .concat();
+            loop {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let resp = resp.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+
+        let payload_peer = payload.clone();
+        let peer_task = tokio::spawn(async move {
+            let mut peer_id = *b"-PC0300-TESTSEEDER01";
+            loop {
+                let Ok((sock, _)) = peer_listener.accept().await else {
+                    break;
+                };
+                let payload_conn = payload_peer.clone();
+                peer_id[19] = peer_id[19].wrapping_add(1);
+                let conn_peer_id = peer_id;
+                tokio::spawn(async move {
+                    let Ok(mut conn) = PeerConnection::accept(sock, info_hash, conn_peer_id).await
+                    else {
+                        return;
+                    };
+                    let mut bf = Bitfield::new(1);
+                    bf.set_piece(0);
+                    if conn
+                        .send(&PeerMessage::Bitfield(bf.as_bytes().to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if conn.send(&PeerMessage::Unchoke).await.is_err() {
+                        return;
+                    }
+                    while let Ok(msg) = conn.recv().await {
+                        if let PeerMessage::Request {
+                            index,
+                            begin,
+                            length,
+                        } = msg
+                        {
+                            let start = begin as usize;
+                            let end = start + length as usize;
+                            if index == 0
+                                && end <= payload_conn.len()
+                                && conn
+                                    .send(&PeerMessage::Piece {
+                                        index,
+                                        begin,
+                                        block: payload_conn[start..end].to_vec(),
+                                    })
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let engine = TorrentEngine::spawn(0);
+        let mut snap_rx = engine.snapshots();
+        engine
+            .send(EngineCommand::AddTorrentBytes {
+                bytes: torrent_bytes,
+                download_dir: tmp_dir.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Phase 1: Piece write fails -> torrent must transition cleanly to TorrentStatus::Error.
+        let errored = timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = snap_rx.borrow_and_update().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    if t.status == TorrentStatus::Error {
+                        break t.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("torrent must transition to TorrentStatus::Error on disk write failure");
+
+        assert!(
+            errored.error_message.as_deref().is_some_and(
+                |m| m.starts_with("Disk write error:") || m.starts_with("Permission denied:")
+            ),
+            "unexpected error_message: {:?}",
+            errored.error_message
+        );
+        assert_eq!(errored.connected_peers, 0);
+        assert_eq!(errored.completed_pieces, 0);
+
+        // Phase 2: Resolve the disk issue and Resume -> must clear error_message and complete.
+        // Add a distinct tracker URL so the test doesn't wait 60s for the first tracker's min_interval.
+        fs::remove_dir_all(&blocking_dir).unwrap();
+        engine
+            .send(EngineCommand::AddTracker {
+                info_hash,
+                url: format!("http://{tracker_addr}/announce?resume=1"),
+            })
+            .await
+            .unwrap();
+        engine.send(EngineCommand::Resume(info_hash)).await.unwrap();
+
+        let seeded = timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = snap_rx.borrow_and_update().clone();
+                if let Some(t) = snap.torrents.iter().find(|t| t.info_hash == info_hash) {
+                    if t.status == TorrentStatus::Seeding {
+                        break t.clone();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("resuming after resolving disk error must complete download");
+
+        assert_eq!(seeded.error_message, None);
+        assert_eq!(seeded.completed_pieces, 1);
+        assert_eq!(fs::read(tmp_dir.join(file_name)).unwrap(), payload);
+
+        assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
+        tracker_task.abort();
+        peer_task.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

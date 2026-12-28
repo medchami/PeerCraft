@@ -94,6 +94,125 @@ impl From<io::Error> for StorageError {
     }
 }
 
+/// Classification of OS/filesystem I/O errors encountered during piece writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskWriteErrorKind {
+    /// Filesystem or quota is out of free space (`ENOSPC`, `EDQUOT`, `ErrorKind::StorageFull`).
+    DiskFull,
+    /// Access denied (`EACCES`, `EPERM`, `ErrorKind::PermissionDenied`).
+    PermissionDenied,
+    /// Filesystem is mounted read-only (`EROFS`, `ErrorKind::ReadOnlyFilesystem`).
+    ReadOnlyFilesystem,
+    /// Any other I/O error during piece write (e.g., unmounted drive or hardware fault).
+    OtherIo,
+}
+
+impl StorageError {
+    /// Classifies `StorageError::Io` into a `DiskWriteErrorKind`.
+    /// Returns `None` for non-I/O errors (such as `HashMismatch` or bounds errors).
+    pub fn disk_write_error_kind(&self) -> Option<DiskWriteErrorKind> {
+        let Self::Io(err) = self else {
+            return None;
+        };
+        match err.kind() {
+            io::ErrorKind::StorageFull => return Some(DiskWriteErrorKind::DiskFull),
+            io::ErrorKind::PermissionDenied => return Some(DiskWriteErrorKind::PermissionDenied),
+            io::ErrorKind::ReadOnlyFilesystem => {
+                return Some(DiskWriteErrorKind::ReadOnlyFilesystem);
+            }
+            _ => {}
+        }
+        #[cfg(unix)]
+        if let Some(code) = err.raw_os_error() {
+            if code == libc::ENOSPC || code == libc::EDQUOT {
+                return Some(DiskWriteErrorKind::DiskFull);
+            }
+            if code == libc::EACCES || code == libc::EPERM {
+                return Some(DiskWriteErrorKind::PermissionDenied);
+            }
+            if code == libc::EROFS {
+                return Some(DiskWriteErrorKind::ReadOnlyFilesystem);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(code) = err.raw_os_error() {
+            // ERROR_DISK_FULL (112), ERROR_HANDLE_DISK_FULL (39)
+            if code == 112 || code == 39 {
+                return Some(DiskWriteErrorKind::DiskFull);
+            }
+            // ERROR_ACCESS_DENIED (5)
+            if code == 5 {
+                return Some(DiskWriteErrorKind::PermissionDenied);
+            }
+            // ERROR_WRITE_PROTECT (19)
+            if code == 19 {
+                return Some(DiskWriteErrorKind::ReadOnlyFilesystem);
+            }
+        }
+        Some(DiskWriteErrorKind::OtherIo)
+    }
+
+    /// Formats a user-facing error message for a fatal disk write error.
+    /// Returns `None` for non-I/O errors such as `HashMismatch`.
+    pub fn format_disk_write_error(&self) -> Option<String> {
+        let kind = self.disk_write_error_kind()?;
+        let Self::Io(err) = self else {
+            return None;
+        };
+        let prefix = match kind {
+            DiskWriteErrorKind::DiskFull => "Disk full",
+            DiskWriteErrorKind::PermissionDenied => "Permission denied",
+            DiskWriteErrorKind::ReadOnlyFilesystem => "Read-only filesystem",
+            DiskWriteErrorKind::OtherIo => "Disk write error",
+        };
+        Some(format!("{prefix}: {err}"))
+    }
+}
+
+/// Returns available disk space in bytes on the filesystem containing `path`
+/// (walking up to the nearest existing ancestor directory if `path` does not yet exist).
+pub fn available_disk_space(path: &Path) -> io::Result<u64> {
+    let target = path
+        .ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+        .unwrap_or_else(|| Path::new("."));
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            )
+        })?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        #[allow(clippy::unnecessary_cast)]
+        Ok((stat.f_bavail as u64).saturating_mul(block_size))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "available disk space query unsupported on this platform",
+        ))
+    }
+}
+
 /// Reason why persisted fast-resume file fingerprints failed to match disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FingerprintMismatch {
@@ -735,6 +854,23 @@ impl FilePieceStore {
         }
         Ok(())
     }
+
+    /// Estimates how many additional bytes of wanted files are not yet allocated on disk.
+    /// Used for pre-add free-space checks so re-adding an existing torrent to seed does
+    /// not false-positive when files are already present.
+    pub fn missing_wanted_bytes_on_disk(&self) -> u64 {
+        let mut missing = 0u64;
+        for (idx, span) in self.files.iter().enumerate() {
+            if self.is_file_skipped(idx) {
+                continue;
+            }
+            let existing = fs::metadata(&span.path)
+                .map(|m| m.len().min(span.length))
+                .unwrap_or(0);
+            missing = missing.saturating_add(span.length.saturating_sub(existing));
+        }
+        missing
+    }
 }
 
 impl PieceStore for FilePieceStore {
@@ -1206,5 +1342,91 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn disk_write_error_classification_and_formatting() {
+        let hash_err = StorageError::HashMismatch { piece_index: 3 };
+        assert_eq!(hash_err.disk_write_error_kind(), None);
+        assert_eq!(hash_err.format_disk_write_error(), None);
+
+        let full_err = StorageError::Io(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "no space left on device",
+        ));
+        assert_eq!(
+            full_err.disk_write_error_kind(),
+            Some(DiskWriteErrorKind::DiskFull)
+        );
+        assert!(full_err
+            .format_disk_write_error()
+            .unwrap()
+            .starts_with("Disk full:"));
+
+        let perm_err = StorageError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "access denied",
+        ));
+        assert_eq!(
+            perm_err.disk_write_error_kind(),
+            Some(DiskWriteErrorKind::PermissionDenied)
+        );
+        assert!(perm_err
+            .format_disk_write_error()
+            .unwrap()
+            .starts_with("Permission denied:"));
+
+        let ro_err = StorageError::Io(io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            "read-only filesystem",
+        ));
+        assert_eq!(
+            ro_err.disk_write_error_kind(),
+            Some(DiskWriteErrorKind::ReadOnlyFilesystem)
+        );
+        assert!(ro_err
+            .format_disk_write_error()
+            .unwrap()
+            .starts_with("Read-only filesystem:"));
+
+        let other_err = StorageError::Io(io::Error::other("broken disk"));
+        assert_eq!(
+            other_err.disk_write_error_kind(),
+            Some(DiskWriteErrorKind::OtherIo)
+        );
+        assert!(other_err
+            .format_disk_write_error()
+            .unwrap()
+            .starts_with("Disk write error:"));
+
+        #[cfg(unix)]
+        {
+            let enospc = StorageError::Io(io::Error::from_raw_os_error(libc::ENOSPC));
+            assert_eq!(
+                enospc.disk_write_error_kind(),
+                Some(DiskWriteErrorKind::DiskFull)
+            );
+            let eacces = StorageError::Io(io::Error::from_raw_os_error(libc::EACCES));
+            assert_eq!(
+                eacces.disk_write_error_kind(),
+                Some(DiskWriteErrorKind::PermissionDenied)
+            );
+            let erofs = StorageError::Io(io::Error::from_raw_os_error(libc::EROFS));
+            assert_eq!(
+                erofs.disk_write_error_kind(),
+                Some(DiskWriteErrorKind::ReadOnlyFilesystem)
+            );
+        }
+    }
+
+    #[test]
+    fn available_disk_space_queries_existing_and_nonexistent_child() {
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir();
+            let nested = tmp.join("peercraft-nonexistent-subdir-for-statvfs-test");
+            let avail = available_disk_space(&nested).expect("statvfs should succeed on temp_dir");
+            assert!(avail > 0);
+        }
     }
 }

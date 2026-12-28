@@ -5271,8 +5271,18 @@ fn format_status_bar_text_with_error(
             "Finished".to_owned()
         }
         TorrentStatus::Error => {
-            if error_message.is_some_and(|m| m.starts_with("Missing files")) {
-                "Missing files".to_owned()
+            if let Some(msg) = error_message {
+                if msg.starts_with("Missing files") {
+                    "Missing files".to_owned()
+                } else if msg.starts_with("Disk full") {
+                    "Disk full".to_owned()
+                } else if msg.starts_with("Permission denied") {
+                    "Permission denied".to_owned()
+                } else if msg.starts_with("Read-only filesystem") {
+                    "Read-only".to_owned()
+                } else {
+                    "Error".to_owned()
+                }
             } else {
                 "Error".to_owned()
             }
@@ -7644,6 +7654,30 @@ mod tests {
                 Some("Missing files: movie.mkv")
             ),
             "Missing files"
+        );
+        assert_eq!(
+            super::format_status_bar_text_with_error(
+                TorrentStatus::Error,
+                0.5,
+                Some("Disk full: no space left on device")
+            ),
+            "Disk full"
+        );
+        assert_eq!(
+            super::format_status_bar_text_with_error(
+                TorrentStatus::Error,
+                0.5,
+                Some("Permission denied: access denied")
+            ),
+            "Permission denied"
+        );
+        assert_eq!(
+            super::format_status_bar_text_with_error(
+                TorrentStatus::Error,
+                0.5,
+                Some("Read-only filesystem: EROFS")
+            ),
+            "Read-only"
         );
         assert_eq!(
             super::format_status_bar_text_with_error(
