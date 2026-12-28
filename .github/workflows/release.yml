@@ -12,12 +12,57 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-linux-x86_64:
-    name: Build Linux x86_64 Tarball
+  build-geoip:
+    name: Build Offline GeoIP Database
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download DB-IP Country Lite CSV and build geoip.bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          CUR_YM="$(date -u +%Y-%m)"
+          PREV_YM="$(date -u -d 'last month' +%Y-%m)"
+          CSV_GZ="dbip-country-lite.csv.gz"
+          DOWNLOADED=0
+          for YM in "$CUR_YM" "$PREV_YM"; do
+            URL="https://download.db-ip.com/free/dbip-country-lite-${YM}.csv.gz"
+            echo "Trying ${URL}..."
+            if curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$CSV_GZ"; then
+              DOWNLOADED=1
+              echo "Downloaded DB-IP Country Lite (${YM})"
+              break
+            fi
+          done
+          if [[ "$DOWNLOADED" -ne 1 ]]; then
+            echo "error: failed to download DB-IP Country Lite for ${CUR_YM} or ${PREV_YM}" >&2
+            exit 1
+          fi
+          python3 scripts/build-geoip.py "$CSV_GZ" assets/geoip/geoip.bin
+          ls -lh assets/geoip/geoip.bin
+
+      - name: Upload GeoIP database artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: geoip-db
+          path: assets/geoip/geoip.bin
+          if-no-files-found: error
+
+  release-linux-x86_64:
+    name: Build Linux x86_64 Tarball
+    needs: build-geoip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download GeoIP database
+        uses: actions/download-artifact@v4
+        with:
+          name: geoip-db
+          path: assets/geoip
 
       - name: Install Linux build dependencies
         run: |
@@ -88,12 +133,19 @@ jobs:
 
   build-appimage:
     name: Build Linux x86_64 AppImage (Ubuntu 22.04)
+    needs: build-geoip
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download GeoIP database
+        uses: actions/download-artifact@v4
+        with:
+          name: geoip-db
+          path: assets/geoip
 
       - name: Install Linux build dependencies
         env:
@@ -142,6 +194,7 @@ jobs:
             test -x squashfs-root/usr/bin/peercraft
             test -f squashfs-root/usr/share/applications/peercraft.desktop
             test -f squashfs-root/usr/share/icons/hicolor/128x128/apps/peercraft.png
+            test -f squashfs-root/usr/share/peercraft/geoip.bin
             grep -q '^Name=PeerCraft$' squashfs-root/usr/share/applications/peercraft.desktop
             grep -q '^Exec=peercraft %U$' squashfs-root/usr/share/applications/peercraft.desktop
             grep -q '^StartupWMClass=peercraft$' squashfs-root/usr/share/applications/peercraft.desktop
@@ -167,10 +220,17 @@ jobs:
 
   release-windows-x86_64:
     name: Build Windows x86_64 Zip
+    needs: build-geoip
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download GeoIP database
+        uses: actions/download-artifact@v4
+        with:
+          name: geoip-db
+          path: assets/geoip
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -223,6 +283,7 @@ jobs:
 
   release-macos:
     name: Build macOS ${{ matrix.arch }} App Bundle
+    needs: build-geoip
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -235,6 +296,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download GeoIP database
+        uses: actions/download-artifact@v4
+        with:
+          name: geoip-db
+          path: assets/geoip
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
