@@ -5,6 +5,28 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **BEP 16 Super-Seeding / Initial Seeding (`bt-core`, `bt-engine`)**
+  - Implemented pure-data `SuperSeedState` (`bt-core/src/super_seed.rs`) and integrated BEP 16 initial-seeding mode into `bt-engine` for seeding torrents, offering rarest unshared pieces one at a time until peers propagate them.
+- **Full Per-Torrent Property Persistence (`bt-engine`)**
+  - Persisted full per-torrent properties (including super-seeding, upload/download limits, ratios, labels, and other per-torrent settings) in `session.bencode` and restored them cleanly across restarts.
+- **Disk-Full & Piece Write Error Handling (`bt-storage`, `bt-engine`, `bt-ui`)**
+  - Added disk-space checks and clean handling of piece write / out-of-space I/O failures, transitioning affected torrents into an explicit error state with user-visible status and recovery instead of crashing or silently looping.
+- **Automated Offline GeoIP Database Bundling in Releases (`.github/workflows/release.yml`)**
+  - Release CI now automatically fetches the latest DB-IP Country Lite dataset, builds `geoip.bin` via `scripts/build-geoip.py`, and bundles it into release archives.
+
+### Changed
+- **Workspace Version (`Cargo.toml`)**
+  - Updated workspace crate version to `0.4.0` (shown live in **Help → About**).
+
+### Fixed
+- **Outbound Seeding Choke Sync & Upload Block Size (`bt-engine`)**
+  - Synchronized choke state for outbound seeding peers when upload slots open (`choke_rx.changed()`) and accepted inbound seeding block requests up to `MAX_UPLOAD_BLOCK_LEN`.
+- **UI Table, Sidebar & Modal Polish (`bt-ui`, `bt-core`)**
+  - Polished table headers, column alignment, sidebar filter counts/states, and label modal UX.
+
 ## [0.3.4] - 2026-12-14
 
 ### Fixed
