@@ -13168,8 +13168,7 @@ mod tests {
             "AddTracker must auto-announce and transition status out of updating..."
         );
 
-        engine.send(EngineCommand::Shutdown).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
 
         // Verify the manually added tracker was persisted in session.bencode.
         let saved = crate::session::load_session(&session_path);
@@ -15697,8 +15696,7 @@ mod tests {
 
         let _ = peer_task.await;
         tracker_task.abort();
-        engine.send(EngineCommand::Shutdown).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(engine.shutdown_with_timeout(Duration::from_secs(3)).await);
 
         // Restart engine from `session.bencode` -> must restore cleanly via fast-resume without SHA-1 errors.
         let engine2 = TorrentEngine::spawn_with_session(0, Some(session_path.clone()));
