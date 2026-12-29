@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 use bt_ui::launch::LaunchInput;
+use bt_ui::tray::WindowWakeHandle;
 
 #[cfg(any(unix, windows, test))]
 use std::fs;
@@ -76,6 +77,7 @@ fn dispatch_ipc_payload(
     buf: &str,
     tx: &mpsc::Sender<LaunchInput>,
     repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
+    wake_handle: &WindowWakeHandle,
 ) {
     let items = decode_ipc_payload(buf);
     let mut sent_any = false;
@@ -85,6 +87,7 @@ fn dispatch_ipc_payload(
         }
     }
     if sent_any {
+        wake_handle.wake_and_show();
         if let Ok(guard) = repaint_ctx.lock() {
             if let Some(ref ctx) = *guard {
                 ctx.request_repaint();
@@ -158,6 +161,7 @@ fn start_tcp_ipc_listener_raw(
     port_file: &Path,
     tx: mpsc::Sender<LaunchInput>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    wake_handle: WindowWakeHandle,
 ) -> std::io::Result<u16> {
     if let Some(parent) = port_file.parent() {
         let _ = fs::create_dir_all(parent);
@@ -173,7 +177,7 @@ fn start_tcp_ipc_listener_raw(
                 let _ = stream.set_read_timeout(Some(TCP_IO_TIMEOUT));
                 let mut buf = String::new();
                 if stream.take(MAX_IPC_BYTES).read_to_string(&mut buf).is_ok() {
-                    dispatch_ipc_payload(&buf, &tx, &repaint_ctx);
+                    dispatch_ipc_payload(&buf, &tx, &repaint_ctx, &wake_handle);
                 }
             }
         });
@@ -213,6 +217,7 @@ pub fn start_ipc_listener(
     socket_path: PathBuf,
     tx: mpsc::Sender<LaunchInput>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    wake_handle: WindowWakeHandle,
 ) -> std::io::Result<IpcServerGuard> {
     if let Some(parent) = socket_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -226,7 +231,7 @@ pub fn start_ipc_listener(
             for stream in listener.incoming().flatten() {
                 let mut buf = String::new();
                 if stream.take(MAX_IPC_BYTES).read_to_string(&mut buf).is_ok() {
-                    dispatch_ipc_payload(&buf, &tx, &repaint_ctx);
+                    dispatch_ipc_payload(&buf, &tx, &repaint_ctx, &wake_handle);
                 }
             }
         });
@@ -243,8 +248,9 @@ pub fn start_ipc_listener(
     port_file: PathBuf,
     tx: mpsc::Sender<LaunchInput>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    wake_handle: WindowWakeHandle,
 ) -> std::io::Result<IpcServerGuard> {
-    let port = start_tcp_ipc_listener_raw(&port_file, tx, repaint_ctx)?;
+    let port = start_tcp_ipc_listener_raw(&port_file, tx, repaint_ctx, wake_handle)?;
     Ok(IpcServerGuard {
         endpoint_path: port_file,
         port,
@@ -256,6 +262,7 @@ pub fn start_ipc_listener(
     _socket_path: PathBuf,
     _tx: mpsc::Sender<LaunchInput>,
     _repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    _wake_handle: WindowWakeHandle,
 ) -> std::io::Result<IpcServerGuard> {
     Ok(IpcServerGuard {})
 }
@@ -280,7 +287,8 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = Arc::new(Mutex::new(None));
-        let guard = start_ipc_listener(sock_path.clone(), tx, repaint_ctx).unwrap();
+        let guard = start_ipc_listener(sock_path.clone(), tx, repaint_ctx, WindowWakeHandle::new())
+            .unwrap();
         assert!(sock_path.exists());
 
         let sent_inputs = vec![
@@ -319,7 +327,8 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = Arc::new(Mutex::new(None));
-        let port = start_tcp_ipc_listener_raw(&port_file, tx, repaint_ctx).unwrap();
+        let port = start_tcp_ipc_listener_raw(&port_file, tx, repaint_ctx, WindowWakeHandle::new())
+            .unwrap();
         assert!(port > 0);
         assert!(port_file.exists());
 
