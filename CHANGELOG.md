@@ -5,6 +5,17 @@ All notable changes to **PeerCraft** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-29
+
+### Fixed
+- **Windows System Tray & Single-Instance Wake-Up (`bt-ui`)**
+  - Fixed unresponsive Windows system tray icon clicks and context menu actions (**Show PeerCraft**, **Quit**, **Resume All**, **Pause All**) when the main window is hidden to the tray (`ViewportCommand::Visible(false)` stops `WM_PAINT` / `RedrawRequested` delivery in `eframe`).
+  - Added `WindowWakeHandle` to capture the Win32 `HWND` and unhide/activate the window before requesting a repaint on tray clicks, menu actions, single-instance IPC launches (`.torrent` / magnet links), and `Ctrl+C`, re-hiding after background tray commands (`Resume All` / `Pause All`).
+
+### Changed
+- **Workspace Version (`Cargo.toml`)**
+  - Updated workspace crate version to `0.4.1` (shown live in **Help → About**).
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

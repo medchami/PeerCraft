@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "bt-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-core",
  "bt-engine",
@@ -556,11 +556,11 @@ dependencies = [
 
 [[package]]
 name = "bt-core"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "bt-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-core",
  "bt-net",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "bt-net"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-core",
  "igd-next",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "bt-storage"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-core",
  "libc",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "bt-ui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bt-core",
  "bt-engine",
