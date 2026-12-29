@@ -601,9 +601,11 @@ dependencies = [
  "muda",
  "notify-rust",
  "open",
+ "raw-window-handle",
  "rfd",
  "tokio",
  "tray-icon",
+ "windows-sys 0.61.2",
  "winit",
  "winres",
 ]

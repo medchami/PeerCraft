@@ -6,6 +6,120 @@
 
 use std::sync::mpsc;
 
+/// Cross-platform handle used to wake a hidden or minimized native main window so `eframe`
+/// resumes its `App::update` loop on platforms where hidden windows stop receiving paint events.
+///
+/// On Windows, `ViewportCommand::Visible(false)` calls `ShowWindow(SW_HIDE)`, after which Windows
+/// stops delivering `WM_PAINT` / `winit::WindowEvent::RedrawRequested` and `eframe::App::update`
+/// never runs again — even when `egui::Context::request_repaint()` is called. Storing the Win32
+/// `HWND` allows tray and single-instance IPC handlers to unhide the window directly via Win32
+/// before requesting a repaint.
+#[derive(Clone, Default)]
+pub struct WindowWakeHandle {
+    #[cfg(target_os = "windows")]
+    hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+}
+
+impl WindowWakeHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Captures the native main window handle from `eframe::CreationContext` (Windows only).
+    pub fn set_from_creation_context(&self, cc: &eframe::CreationContext<'_>) {
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use std::sync::atomic::Ordering;
+
+            if let Ok(handle) = cc.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.hwnd.store(win32.hwnd.get(), Ordering::Release);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = cc;
+        }
+    }
+
+    /// Ensures the native window is visible, unminimized, and brought to the foreground.
+    pub fn wake_and_show(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as HWND;
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        ShowWindow(hwnd, SW_SHOW);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    /// If the native window is currently hidden or minimized, unhides it so Windows delivers
+    /// `WM_PAINT` and `eframe` runs `App::update` to drain pending commands.
+    pub fn wake_if_hidden_or_minimized(&self, activate: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                SW_SHOWNOACTIVATE,
+            };
+
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = raw as HWND;
+                unsafe {
+                    let hidden = IsWindowVisible(hwnd) == 0;
+                    let iconic = IsIconic(hwnd) != 0;
+                    if hidden || iconic {
+                        if activate {
+                            if iconic {
+                                ShowWindow(hwnd, SW_RESTORE);
+                            } else {
+                                ShowWindow(hwnd, SW_SHOW);
+                            }
+                            SetForegroundWindow(hwnd);
+                        } else {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = activate;
+        }
+    }
+
+    /// Wakes the native window appropriately for a tray command so `eframe` can process it.
+    pub fn wake_for_command(&self, cmd: TrayCommand) {
+        match cmd {
+            TrayCommand::ShowWindow => self.wake_and_show(),
+            TrayCommand::ToggleVisibility => self.wake_if_hidden_or_minimized(true),
+            TrayCommand::ResumeAll | TrayCommand::PauseAll | TrayCommand::Quit => {
+                self.wake_if_hidden_or_minimized(false);
+            }
+        }
+    }
+}
+
 /// Cross-platform application / bundle identifier for native desktop notifications
 /// (macOS bundle ID & Windows AppUserModelID).
 pub const NOTIFICATION_APP_ID: &str = "com.dzdevelopers.peercraft";
@@ -125,7 +239,7 @@ mod platform {
     use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
     use tokio::sync::mpsc as tokio_mpsc;
 
-    use super::{rgba_to_argb32, TrayCommand};
+    use super::{rgba_to_argb32, TrayCommand, WindowWakeHandle};
 
     enum TrayUpdate {
         Tooltip(String),
@@ -234,6 +348,7 @@ mod platform {
         pub fn spawn(
             repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
             icon_rgba: Option<(u32, u32, Vec<u8>)>,
+            _wake_handle: WindowWakeHandle,
         ) -> (Option<Self>, mpsc::Receiver<TrayCommand>) {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (update_tx, mut update_rx) = tokio_mpsc::unbounded_channel();
@@ -355,16 +470,18 @@ mod platform {
     #[cfg(target_os = "windows")]
     use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-    use super::TrayCommand;
+    use super::{TrayCommand, WindowWakeHandle};
 
     fn emit(
         cmd_tx: &Arc<Mutex<mpsc::Sender<TrayCommand>>>,
         repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
+        wake_handle: &WindowWakeHandle,
         cmd: TrayCommand,
     ) {
         if let Ok(tx) = cmd_tx.lock() {
             let _ = tx.send(cmd);
         }
+        wake_handle.wake_for_command(cmd);
         if let Ok(guard) = repaint_ctx.lock() {
             if let Some(ref ctx) = *guard {
                 ctx.request_repaint();
@@ -385,6 +502,7 @@ mod platform {
         pub fn spawn(
             repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
             icon_rgba: Option<(u32, u32, Vec<u8>)>,
+            wake_handle: WindowWakeHandle,
         ) -> (Option<Self>, mpsc::Receiver<TrayCommand>) {
             let (cmd_tx, cmd_rx) = mpsc::channel();
 
@@ -450,6 +568,7 @@ mod platform {
 
             let menu_tx = Arc::clone(&shared_tx);
             let menu_ctx = Arc::clone(&repaint_ctx);
+            let menu_wake = wake_handle.clone();
             let _ = MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 let cmd = if event.id == toggle_id {
                     Some(TrayCommand::ToggleVisibility)
@@ -463,7 +582,7 @@ mod platform {
                     None
                 };
                 if let Some(cmd) = cmd {
-                    emit(&menu_tx, &menu_ctx, cmd);
+                    emit(&menu_tx, &menu_ctx, &menu_wake, cmd);
                 }
             })));
 
@@ -471,6 +590,7 @@ mod platform {
             {
                 let tray_tx = Arc::clone(&shared_tx);
                 let tray_ctx = Arc::clone(&repaint_ctx);
+                let tray_wake = wake_handle;
                 TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
                     TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -481,10 +601,14 @@ mod platform {
                         button: MouseButton::Left,
                         ..
                     } => {
-                        emit(&tray_tx, &tray_ctx, TrayCommand::ShowWindow);
+                        emit(&tray_tx, &tray_ctx, &tray_wake, TrayCommand::ShowWindow);
                     }
                     _ => {}
                 }));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = wake_handle;
             }
 
             (
@@ -545,7 +669,7 @@ mod platform {
 mod platform {
     use std::sync::{mpsc, Arc, Mutex};
 
-    use super::TrayCommand;
+    use super::{TrayCommand, WindowWakeHandle};
 
     pub struct TrayController;
 
@@ -553,6 +677,7 @@ mod platform {
         pub fn spawn(
             _repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
             _icon_rgba: Option<(u32, u32, Vec<u8>)>,
+            _wake_handle: WindowWakeHandle,
         ) -> (Option<Self>, mpsc::Receiver<TrayCommand>) {
             let (_tx, rx) = mpsc::channel();
             (None, rx)

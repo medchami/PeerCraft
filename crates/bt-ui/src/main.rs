@@ -17,6 +17,7 @@ use bt_engine::{EngineHandle, TorrentEngine};
 use bt_ui::app::{EngineBridge, PeercraftApp};
 use bt_ui::launch::parse_cli_args;
 use bt_ui::player::{ActivePlayerSession, MpvCommand, MpvPlayerState, PlayerLaunchError};
+use bt_ui::tray::WindowWakeHandle;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -201,7 +202,14 @@ fn main() -> eframe::Result {
 
     let (ipc_tx, ipc_rx) = mpsc::channel();
     let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-    let _ipc_guard = ipc::start_ipc_listener(socket_path, ipc_tx, Arc::clone(&repaint_ctx)).ok();
+    let wake_handle = WindowWakeHandle::new();
+    let _ipc_guard = ipc::start_ipc_listener(
+        socket_path,
+        ipc_tx,
+        Arc::clone(&repaint_ctx),
+        wake_handle.clone(),
+    )
+    .ok();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -227,9 +235,11 @@ fn main() -> eframe::Result {
         let force_exit_sig = Arc::clone(&force_exit);
         let handle_sig = handle.clone();
         let repaint_sig = Arc::clone(&repaint_ctx);
+        let wake_sig = wake_handle.clone();
         runtime.spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 force_exit_sig.store(true, Ordering::Release);
+                wake_sig.wake_if_hidden_or_minimized(false);
                 if let Ok(guard) = repaint_sig.lock() {
                     if let Some(ref ctx) = *guard {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -284,6 +294,7 @@ fn main() -> eframe::Result {
         "PeerCraft",
         options,
         Box::new(move |cc| {
+            wake_handle.set_from_creation_context(cc);
             if let Ok(mut guard) = repaint_ctx.lock() {
                 *guard = Some(cc.egui_ctx.clone());
             }
@@ -291,7 +302,7 @@ fn main() -> eframe::Result {
                 PeercraftApp::new(cc, default_dir, initial_settings, Box::new(bridge))
                     .with_shutdown_flag(force_exit)
                     .with_launch_inputs(initial_inputs, Some(ipc_rx))
-                    .with_tray(&cc.egui_ctx, tray_icon_rgba),
+                    .with_tray(&cc.egui_ctx, tray_icon_rgba, wake_handle),
             ))
         }),
     )

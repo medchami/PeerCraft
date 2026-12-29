@@ -44,7 +44,7 @@ use crate::player::{
     StreamBufferingReason, StreamPlaybackInputs, StreamPlaybackState,
 };
 use crate::theme;
-use crate::tray::{send_completion_notification, TrayCommand, TrayController};
+use crate::tray::{send_completion_notification, TrayCommand, TrayController, WindowWakeHandle};
 use crate::PeercraftUi;
 
 const SPEED_HISTORY_CAPACITY: usize = 90;
@@ -847,11 +847,13 @@ impl PeercraftApp {
         mut self,
         ctx: &egui::Context,
         icon_rgba: Option<(u32, u32, Vec<u8>)>,
+        wake_handle: WindowWakeHandle,
     ) -> Self {
         if let Ok(mut guard) = self.tray_repaint_ctx.lock() {
             *guard = Some(ctx.clone());
         }
-        let (tray, rx) = TrayController::spawn(Arc::clone(&self.tray_repaint_ctx), icon_rgba);
+        let (tray, rx) =
+            TrayController::spawn(Arc::clone(&self.tray_repaint_ctx), icon_rgba, wake_handle);
         self.tray = tray;
         self.tray_rx = Some(rx);
         self
@@ -903,6 +905,7 @@ impl PeercraftApp {
                 cmds.push(cmd);
             }
         }
+        let mut had_background_cmd = false;
         for cmd in cmds {
             match cmd {
                 TrayCommand::ShowWindow => {
@@ -916,6 +919,7 @@ impl PeercraftApp {
                     }
                 }
                 TrayCommand::ResumeAll => {
+                    had_background_cmd = true;
                     let hashes: Vec<InfoHash> = self
                         .ui
                         .snapshot
@@ -931,6 +935,7 @@ impl PeercraftApp {
                     }
                 }
                 TrayCommand::PauseAll => {
+                    had_background_cmd = true;
                     let hashes: Vec<InfoHash> = self
                         .ui
                         .snapshot
@@ -956,6 +961,15 @@ impl PeercraftApp {
                 }
             }
         }
+        // On Windows, background tray actions (Resume All / Pause All) temporarily unhide the
+        // window with SW_SHOWNOACTIVATE so eframe wakes up to process them; re-hide if the
+        // window should remain in the tray.
+        #[cfg(target_os = "windows")]
+        if had_background_cmd && self.window_hidden && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = had_background_cmd;
     }
 
     fn update_tray_tooltip(&mut self) {
