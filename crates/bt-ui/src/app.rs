@@ -266,6 +266,15 @@ fn next_select_all_state(state: FileSelectionState) -> bool {
     !matches!(state, FileSelectionState::All)
 }
 
+/// Grace window during which a newly opened `Add New Torrent` viewport re-claims focus if the
+/// OS / window manager returns focus to the main window (e.g., right after closing a native
+/// `.torrent` file picker, restoring from tray on IPC launch, or mapping the main window).
+const ADD_DIALOG_FOCUS_WINDOW: Duration = Duration::from_millis(350);
+
+fn should_send_dialog_focus(now: Instant, deadline: Instant, is_focused: bool) -> bool {
+    now <= deadline && !is_focused
+}
+
 struct AddTorrentDialog {
     source: AddSource,
     info_hash: Option<InfoHash>,
@@ -284,6 +293,17 @@ struct AddTorrentDialog {
     resolved_meta: Option<(Metainfo, Vec<u8>)>,
     metadata_rx: Option<MagnetPreviewRx>,
     metadata_status: Option<String>,
+    focus_until: Option<Instant>,
+    focus_attention: bool,
+}
+
+impl AddTorrentDialog {
+    fn request_focus(&mut self, request_attention: bool) {
+        self.focus_until = Some(Instant::now() + ADD_DIALOG_FOCUS_WINDOW);
+        if request_attention {
+            self.focus_attention = true;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -873,15 +893,21 @@ impl PeercraftApp {
     }
 
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.restore_from_tray_inner(ctx, true);
+    }
+
+    fn restore_from_tray_inner(&mut self, ctx: &egui::Context, focus_main: bool) {
         self.window_hidden = false;
         self.hidden_since = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        if Self::uses_minimize_for_tray_hide() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
+        if focus_main {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if Self::uses_minimize_for_tray_hide() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
         }
         if let Some(ref mut tray) = self.tray {
             tray.set_window_hidden(false);
@@ -1022,12 +1048,6 @@ impl PeercraftApp {
                 }
             }
         }
-        if notify_window {
-            self.restore_from_tray(ctx);
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-        }
 
         if self.add_dialog.is_none() {
             while let Some(next) = self.pending_launch_inputs.pop_front() {
@@ -1042,6 +1062,22 @@ impl PeercraftApp {
                     }
                     LaunchInput::FocusOnly => {}
                 }
+            }
+        }
+
+        if notify_window {
+            if self.add_dialog.is_some() {
+                if self.window_hidden {
+                    self.restore_from_tray_inner(ctx, false);
+                }
+                if let Some(ref mut dialog) = self.add_dialog {
+                    dialog.request_focus(true);
+                }
+            } else {
+                self.restore_from_tray(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
             }
         }
     }
@@ -1100,6 +1136,8 @@ impl PeercraftApp {
                     resolved_meta: None,
                     metadata_rx: None,
                     metadata_status: None,
+                    focus_until: Some(Instant::now() + ADD_DIALOG_FOCUS_WINDOW),
+                    focus_attention: false,
                 });
             }
             Err(err) => {
@@ -1124,6 +1162,8 @@ impl PeercraftApp {
                     resolved_meta: None,
                     metadata_rx: None,
                     metadata_status: None,
+                    focus_until: Some(Instant::now() + ADD_DIALOG_FOCUS_WINDOW),
+                    focus_attention: false,
                 });
             }
         }
@@ -1159,6 +1199,8 @@ impl PeercraftApp {
                         "Fetching metadata from peers (BEP 9/10)... (or click OK to start immediately)"
                             .to_owned(),
                     ),
+                    focus_until: Some(Instant::now() + ADD_DIALOG_FOCUS_WINDOW),
+                    focus_attention: false,
                 });
             }
             Err(err) => {
@@ -3211,6 +3253,7 @@ impl PeercraftApp {
         let mut builder = egui::ViewportBuilder::default()
             .with_app_id(crate::APP_ID)
             .with_title("Add New Torrent")
+            .with_active(true)
             .with_inner_size(theme::scaled_modal_size(
                 [600.0, 480.0],
                 font_size,
@@ -3227,6 +3270,26 @@ impl PeercraftApp {
 
         let dark = self.dark_mode;
         ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+            if let Some(deadline) = dialog.focus_until {
+                let now = Instant::now();
+                let is_focused = vp_ctx.input(|i| i.viewport().focused) == Some(true);
+                if should_send_dialog_focus(now, deadline, is_focused) {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                if dialog.focus_attention {
+                    vp_ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                    dialog.focus_attention = false;
+                }
+                if now < deadline {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    vp_ctx.request_repaint_after(Duration::from_millis(50));
+                } else {
+                    dialog.focus_until = None;
+                }
+            }
+
             if vp_ctx.input(|i| i.viewport().close_requested())
                 || (!has_warning
                     && vp_ctx
@@ -3303,6 +3366,7 @@ impl PeercraftApp {
                                                     dialog.save_as =
                                                         folder.to_string_lossy().into_owned();
                                                 }
+                                                dialog.request_focus(false);
                                             }
                                         });
                                         ui.end_row();
@@ -7083,6 +7147,7 @@ fn format_event(ev: &EngineEvent) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashSet, VecDeque};
+    use std::time::{Duration, Instant};
 
     use bt_core::{
         Bitfield, EngineSnapshot, InfoHash, PeerSnapshot, TorrentPriority, TorrentProperties,
@@ -7096,13 +7161,13 @@ mod tests {
     use super::{
         apply_selection_nav, downloading_pill_colors, files_selection_state, format_rate_limit,
         format_status_bar_text, format_swarm_count, matches_search_query, next_select_all_state,
-        should_pause_on_toggle, slice_char_range, sort_peers, sort_trackers, speed_graph_palette,
-        speed_plot_y_ceiling, speed_sample_from_snapshot, splice_char_range, step_selection,
-        table_row_tail_fill, toggle_sort, torrent_peer_counts, torrent_seed_counts,
-        AddTorrentFileColumns, DialogFileEntry, FileSelectionState, PeerSortColumn, SelectionNav,
-        SpeedSample, TorrentSelection, TrackerSortColumn, ADD_FILE_NAME_MAX, ADD_FILE_NAME_MIN,
-        ADD_FILE_PATH_MAX, ADD_FILE_PATH_MIN, ADD_FILE_SIZE_MAX, ADD_FILE_SIZE_MIN,
-        MIN_SPEED_Y_CEILING_BPS,
+        should_pause_on_toggle, should_send_dialog_focus, slice_char_range, sort_peers,
+        sort_trackers, speed_graph_palette, speed_plot_y_ceiling, speed_sample_from_snapshot,
+        splice_char_range, step_selection, table_row_tail_fill, toggle_sort, torrent_peer_counts,
+        torrent_seed_counts, AddTorrentFileColumns, DialogFileEntry, FileSelectionState,
+        PeerSortColumn, SelectionNav, SpeedSample, TorrentSelection, TrackerSortColumn,
+        ADD_DIALOG_FOCUS_WINDOW, ADD_FILE_NAME_MAX, ADD_FILE_NAME_MIN, ADD_FILE_PATH_MAX,
+        ADD_FILE_PATH_MIN, ADD_FILE_SIZE_MAX, ADD_FILE_SIZE_MIN, MIN_SPEED_Y_CEILING_BPS,
     };
 
     #[test]
@@ -8152,5 +8217,17 @@ mod tests {
         files[1].selected = false;
         assert_eq!(files_selection_state(&files), FileSelectionState::None);
         assert!(next_select_all_state(FileSelectionState::None));
+    }
+
+    #[test]
+    fn add_dialog_focus_helper_only_requests_focus_when_unfocused_within_window() {
+        let now = Instant::now();
+        let future = now + ADD_DIALOG_FOCUS_WINDOW;
+        let past = now - Duration::from_millis(1);
+
+        assert!(should_send_dialog_focus(now, future, false));
+        assert!(!should_send_dialog_focus(now, future, true));
+        assert!(!should_send_dialog_focus(now, past, false));
+        assert!(!should_send_dialog_focus(now, past, true));
     }
 }
